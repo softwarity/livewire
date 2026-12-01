@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 0.7.0
+
 ### Fixes
 
 - **Go: one change wakes every read of a source**, not one of them. The registry runs one read per distinct key, each waiting on the channel `Wake` returns, and a send on a Go channel is received once: a source handing every read the same channel woke one of them per change, and the other filters, or the other callers of a `SourceWithContext`, stayed on what they had. A source may now implement `WakerWithContext` beside `Wake`: the registry calls `WakeContext(ctx)` once per read, with a context that ends when that read stops, so the source hands each read its own channel, sends on all of them, and forgets one when its context ends (`context.AfterFunc`). A source without it is woken through `Wake`, as before. The NestJS and Quarkus servers are not concerned: an Observable and a Multi deliver to every subscriber.
