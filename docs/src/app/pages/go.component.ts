@@ -40,6 +40,15 @@ import { CodeComponent } from '../code/code.component';
       returns a channel that never sends.
     </div>
 
+    <div class="callout">
+      One read runs per distinct key, and a send on a Go channel is received once: a single
+      <code>Wake()</code> channel wakes one of those reads per change. A source whose keys can differ
+      (filters, or who is asking) implements <code>WakerWithContext</code> as well: the registry calls
+      <code>WakeContext(ctx)</code> once per read instead, with a context that ends when that read stops,
+      and the source hands each read its own channel, sends on all of them, and forgets one when its
+      context ends (<code>context.AfterFunc</code>). See the module's README for the code.
+    </div>
+
     <h3>Rows</h3>
 
     <p>

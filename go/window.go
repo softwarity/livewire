@@ -44,10 +44,33 @@ type Source interface {
 	//
 	// It must not be closed while the source is in use; a source with nothing
 	// to follow returns a channel that never sends.
+	//
+	// Every shared read of this source (one per distinct Key) receives from
+	// what Wake returns. If it is one channel, a send wakes one of them only:
+	// a source whose keys differ implements WakerWithContext as well.
 	Wake() <-chan struct{}
 
 	// Read is the window as it stands.
 	Read(ctx context.Context, query any) (Window, error)
+}
+
+// WakerWithContext is what a Source (or a SourceWithContext) implements, beside
+// Wake, when one wake has to reach every shared read of it.
+//
+// The registry runs one read per distinct Key, and each one waits on its wake
+// channel. A send on a channel is received once: a single channel shared by
+// all of them, as Wake gives, wakes one read per change and leaves the others
+// on what they had, so two filters, or two callers of a SourceWithContext,
+// would not both follow it. When a source has this method, the registry calls
+// it instead of Wake, once per shared read, with a context that ends when
+// that read stops (its last watcher left). The source answers a channel of
+// that read's own, sends on every channel it handed out, and forgets one when
+// its context ends (context.AfterFunc).
+//
+// The channel may be closed once its context has ended, never before. A
+// source without the method is woken through Wake, as before.
+type WakerWithContext interface {
+	WakeContext(ctx context.Context) <-chan struct{}
 }
 
 // SourceWithContext is a live list whose window depends on who is asking -
@@ -202,15 +225,15 @@ func (r *Registry) Watch(topic string, source Source, query any) (<-chan Window,
 	// hold the pump, and a window it missed is superseded by the next anyway.
 	updates := make(chan Window, 1)
 	shared.watchers[id] = updates
-	last := shared.last
+	// What the window already holds, so a late watcher is not left waiting for
+	// the next change to see anything at all. Under the lock: a read publishing
+	// meanwhile would otherwise fill the buffer first, and this send would
+	// block, then hand the watcher an older window after a newer one.
+	if shared.last != nil {
+		updates <- *shared.last
+	}
 	shared.mutex.Unlock()
 	r.mutex.Unlock()
-
-	// What the window already holds, so a late watcher is not left waiting for
-	// the next change to see anything at all.
-	if last != nil {
-		updates <- *last
-	}
 
 	return updates, func() { r.leave(key, shared, id) }
 }
@@ -235,9 +258,11 @@ func (r *Registry) leave(key string, shared *window, id int) {
 
 // pump reads once, then on every gathered burst, and publishes what changed.
 func (r *Registry) pump(ctx context.Context, shared *window, source Source, query any) {
+	// The wake first, then the first read: a change landing between the two
+	// is either in that read or wakes the next one, never lost.
+	wake := wakeOf(ctx, source)
 	r.readInto(ctx, shared, source, query)
 
-	wake := source.Wake()
 	for {
 		select {
 		case <-ctx.Done():
@@ -253,6 +278,19 @@ func (r *Registry) pump(ctx context.Context, shared *window, source Source, quer
 			r.readInto(ctx, shared, source, query)
 		}
 	}
+}
+
+// wakeOf answers the channel this read waits on: its own when the source
+// gives one per read, the source's single one otherwise.
+func wakeOf(ctx context.Context, source Source) <-chan struct{} {
+	var inner any = source
+	if wrapped, ok := source.(contextual); ok {
+		inner = wrapped.SourceWithContext
+	}
+	if waker, ok := inner.(WakerWithContext); ok {
+		return waker.WakeContext(ctx)
+	}
+	return source.Wake()
 }
 
 // drain swallows whatever else arrives during the coalescing window. It
@@ -293,13 +331,12 @@ func (r *Registry) readInto(ctx context.Context, shared *window, source Source, 
 	}
 	shared.last = &next
 	shared.signature = signature
-	watchers := make([]chan Window, 0, len(shared.watchers))
-	for _, updates := range shared.watchers {
-		watchers = append(watchers, updates)
-	}
-	shared.mutex.Unlock()
+	// Sent under the lock: leave closes a watcher's channel under it, and a
+	// send on a closed channel panics. A send here never blocks, so holding
+	// the lock costs nothing.
+	defer shared.mutex.Unlock()
 
-	for _, updates := range watchers {
+	for _, updates := range shared.watchers {
 		select {
 		case updates <- next:
 		default:

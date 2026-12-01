@@ -208,6 +208,17 @@ func (s *MessagesSource) Key(q any) string {
 // Return a channel that never sends.
 func (s *MessagesSource) Wake() <-chan struct{} { return s.changes }
 
+// One read runs per distinct key, and a send on a channel is received once:
+// with keys that differ, the single channel above wakes one read per change.
+// So also implement WakerWithContext: the registry calls this once per read
+// instead of Wake, and ctx ends when that read stops.
+func (s *MessagesSource) WakeContext(ctx context.Context) <-chan struct{} {
+    wake := make(chan struct{}, 1)
+    s.register(wake)                                      // s.changed() sends on every registered channel, non-blocking
+    context.AfterFunc(ctx, func() { s.unregister(wake) }) // the read stopped: forget its channel
+    return wake
+}
+
 // The window as it stands.
 func (s *MessagesSource) Read(ctx context.Context, q any) (livewire.Window, error) {
     rows, total, err := s.page(ctx, q.(query))
@@ -598,6 +609,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | `NewServer(registry, Options{Authorize, Refusal, Origins, Logger})` | an `http.Handler`; `Notify(ctx, topic, payload)` on it |
 | `Registry.Handle(name, Command)` | A command — level 2 |
 | `Source` | `ReadQuery(json.RawMessage) (any, error)`, `Key(any) string`, `Wake() <-chan struct{}`, `Read(ctx, any) (Window, error)` |
+| `WakerWithContext` | Optional, beside `Wake`: `WakeContext(ctx) <-chan struct{}`, called once per read (one per distinct key) instead of `Wake`; one channel per call, all of them sent on, each forgotten when its `ctx` ends |
 | `Row{ID, UpdatedAt, Data}` / `Window{Rows, Total *int, Pivot *int}` | |
 | `Text` / `Whole` / `LimitOf`, `CoalesceDefault`, `MaxLimit` | |
 

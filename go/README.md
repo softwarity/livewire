@@ -68,6 +68,47 @@ registry.RegisterWithContext("tasks", tasks{})
 Who is asking comes from the opening request, never from the query: the client
 writes the query, and could put someone else there. A `Source` is untouched.
 
+## One change, every reader
+
+The registry runs one read per distinct key, and each waits on the channel
+`Wake` returns. A send on a Go channel is received once: if `Wake` hands every
+read the same channel, a change wakes one of them, and the other filters, or
+the other callers of a `SourceWithContext`, stay on what they had.
+
+A source whose keys can differ implements `WakerWithContext` as well. The
+registry then calls `WakeContext` instead of `Wake`, once per read, with a
+context that ends when that read stops (its last watcher left). Hand each read
+its own channel, send on all of them, and forget one when its context ends:
+
+```go
+func (s *MessagesSource) WakeContext(ctx context.Context) <-chan struct{} {
+	wake := make(chan struct{}, 1)
+	s.mutex.Lock()
+	s.wakes[wake] = struct{}{}
+	s.mutex.Unlock()
+	context.AfterFunc(ctx, func() { // the read stopped: forget its channel
+		s.mutex.Lock()
+		delete(s.wakes, wake)
+		s.mutex.Unlock()
+	})
+	return wake
+}
+
+func (s *MessagesSource) changed() { // every read, not one of them
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for wake := range s.wakes {
+		select {
+		case wake <- struct{}{}:
+		default: // already woken: the read will see this change too
+		}
+	}
+}
+```
+
+A source without `WakeContext` is woken through `Wake`, as before; a single
+channel is right only when every read of the source shares one key.
+
 ## What the registry does for you
 
 - **One read per question.** Ten clients asking the same thing share one query.

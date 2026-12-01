@@ -241,6 +241,51 @@ func (f *failing) Read(context.Context, any) (Window, error) {
 	return f.window, nil
 }
 
+// Watchers come and go while the read publishes: a window must never be sent
+// on a channel leave has just closed (a panic), nor race with the close.
+func TestWatchersLeavingWhileAReadPublishes(t *testing.T) {
+	registry, source := NewRegistry(time.Millisecond), newCounting()
+
+	keep, leaveKeep := registry.Watch("rows", source, "a")
+	defer leaveKeep()
+	awaitWindow(t, keep)
+
+	stop := make(chan struct{})
+	moved := make(chan struct{})
+	go func() {
+		defer close(moved)
+		for version := 0; ; version++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			source.moveTo(Window{Rows: []Row{{ID: "a", UpdatedAt: time.Unix(int64(version), 0).UTC().Format(time.RFC3339)}}})
+			select {
+			case source.wake <- struct{}{}:
+			default:
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+
+	var group sync.WaitGroup
+	for range 8 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 50 {
+				_, leave := registry.Watch("rows", source, "a")
+				time.Sleep(200 * time.Microsecond)
+				leave()
+			}
+		}()
+	}
+	group.Wait()
+	close(stop)
+	<-moved
+}
+
 func TestQueryHelpers(t *testing.T) {
 	raw := map[string]any{"search": "  HVN ", "blank": "   ", "number": 42.0, "offset": 3.7, "negative": -1.0}
 
