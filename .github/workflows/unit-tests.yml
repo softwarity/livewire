@@ -30,6 +30,14 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run check
+      # Compiled before the suite, not inside it: jest runs the spec files side by
+      # side, and a cargo build of the fixture in the Rust spec's beforeAll takes
+      # every core of the runner while the Go and Quarkus servers answer theirs -
+      # enough to delay a frame behind an HTTP request and fail a scenario. The
+      # spec's own cargo build then has nothing left to do.
+      - name: Build the Rust conformance fixture
+        working-directory: rust
+        run: cargo build --locked --example conformance --features axum
       - run: npm test
 
   go:
