@@ -2,6 +2,14 @@
 
 ## NEXT RELEASE
 
+### Features
+
+- **A Rust server**, the crate `softwarity-livewire` (`rust/`, library `livewire`): the fifth implementation of the contract, and it passes the same nineteen conformance scenarios as the in-memory, NestJS, Go and Quarkus servers, level 2 included, over a real socket (`packages/mock/test/rust-server.spec.ts` drives `rust/examples/conformance.rs`). Edition 2024, on Tokio, no `unsafe`. A source implements `Source` — `read_query(raw, opening)`, `key`, `wake` and an `async fn read` — and is registered by topic on a `Registry`; `Signal::notify()` wakes every shared read that follows it, every key and not one of them. The server owns no socket: `Server::open(opening)` answers a `Connection` fed with the text frames read and an `Outbox` of what to write back (a text frame, or a close with its code), and `serve` drives the two over any `Stream` of text and any `TextSink` — a server with a WebSocket stack of its own carries Livewire without a second one. The `axum` feature adds a ready-made route. The upgrade request is the socket's `Opening` (`header`, `cookie`, `query_param`, `extensions`), read by every subscription of the socket and by its commands; `Options::authorize` refuses with a reason, sent as the `error` frame before the 1008 close. Commands are closures registered by name and answered exactly once, a handler that panics included; `Server::notify` tells every open socket. The crate carries the version of the release and is fetched from git under its tag (`softwarity-livewire = { git = "https://github.com/softwarity/livewire", tag = "vX.Y.Z" }`); the release publishes it to crates.io as soon as the organisation has a `CARGO_REGISTRY_TOKEN`, and CI runs `cargo fmt`, `clippy -D warnings`, its tests and a packaging dry run.
+
+### Documentation
+
+- **A Rust page on the site**, and Rust beside NestJS, Go and Quarkus in the README, the getting-started tabs and the conformance page.
+
 ---
 
 ## 0.7.0

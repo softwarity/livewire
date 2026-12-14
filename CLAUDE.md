@@ -29,17 +29,18 @@ Extrait du socle temps réel de `fpl-svc` / `fpl-ui` (en production), générali
 | ✅ | `packages/angular` — `@softwarity/livewire` | 47 |
 | ✅ | `go/` — `github.com/softwarity/livewire/go` | 32, sous `-race` |
 | ✅ | `quarkus/` — `io.softwarity:quarkus-livewire` (+ fixture `conformance/`) | 12 |
-| ✅ | `docs/` — site GitHub Pages, 7 pages, **démo qui tourne** | — |
+| ✅ | `rust/` — crate `softwarity-livewire`, lib `livewire` (+ fixture `examples/conformance.rs`) | 61 |
+| ✅ | `docs/` — site GitHub Pages, 8 pages, **démo qui tourne** | — |
 
-Les 19 scénarios serveur passent contre **quatre** serveurs : en mémoire, NestJS
+Les 19 scénarios serveur passent contre **cinq** serveurs : en mémoire, NestJS
 (socket `ws` réel), Go (binaire compilé, socket réel), Quarkus (fast-jar de la
-fixture, socket réel). Les 11 scénarios client
+fixture, socket réel), Rust (exemple compilé, servi par l'adaptateur axum, socket réel). Les 11 scénarios client
 passent contre le client Angular — ils nourrissent des trames et lisent ce que
 l'écran montrerait, ce qui couvre le transport *et* l'application des trames.
 Les deux défauts de la 0.2.x (envoi sur socket `CONNECTING`, styles avalés) sont
 passés à travers 32 tests parce que rien ne mettait le client à l'épreuve.
 
-CI : `unit-tests.yml` (job TypeScript, avec un JDK pour la conformité Quarkus, + job Go + job Quarkus), `release.yml` (vérifie le token
+CI : `unit-tests.yml` (job TypeScript, avec un JDK et cargo pour les conformités Quarkus et Rust, + job Go + job Quarkus + job Rust : fmt, clippy `-D warnings`, tests, `cargo publish --dry-run`), `release.yml` (vérifie le token
 npm, le token Central et la clé GPG ; bump commun, build, tests, stage aussi les poms ;
 puis `release-flow` avec `publish: ./scripts/publish.sh`, qui tourne **après le commit
 et le tag locaux, avant tout push** : `./mvnw -Prelease deploy` vers Maven Central —
@@ -68,8 +69,9 @@ packages/nestjs/     LivewireModule.forRoot, LivewireGateway, WindowedSource/Pag
 packages/angular/    LivewireClient, LiveList, LiveTopic, LiveWindowDataSource, LiveIndicatorComponent
 go/                  protocol.go, patch.go, window.go (Registry), server.go, cmd/conformance (fixture de test)
 quarkus/             runtime/ (Livewire, Registry, Connection, Frames, Source…) + conformance/ (fixture, jamais publiée)
+rust/                src/ (protocol, patch, window = Registry/Source/Signal, server = Server/Connection/Outbox/serve, opening, query, axum) + examples/conformance.rs
 docs/                site Angular 21 autonome (pas un workspace npm) publié sur GitHub Pages
-scripts/version-all.mjs   passe tous les paquets au même numéro et épingle les dépendances croisées (POM Maven compris)
+scripts/version-all.mjs   passe tous les paquets au même numéro et épingle les dépendances croisées (POM Maven, Cargo.toml et Cargo.lock compris)
 ```
 
 ## 4. Décisions tranchées — ne pas rouvrir sans raison
@@ -217,6 +219,8 @@ cd go && go vet ./... && go test -race ./...
 
 cd quarkus && ./mvnw verify      # le diff, la signature, le registre
 
+cd rust && cargo fmt --check && cargo clippy --all-features --all-targets -- -D warnings && cargo test --all-features
+
 # Le site consomme les paquets construits : `npm run build` à la racine d'abord.
 cd docs && npm ci && npm start   # le site, avec la démo, sur :4200
 cd docs && npm run build         # ce que fait deploy-doc.yml (avec --base-href /livewire/)
@@ -230,6 +234,12 @@ Idem côté Quarkus : `quarkus-server.spec.ts` lance `./mvnw package` puis le
 fast-jar de `quarkus/conformance` sur un port libre, et attend que le port
 accepte une connexion (l'événement de démarrage de Quarkus passe avant que le
 serveur HTTP écoute). Sautée là où `java` est absent.
+
+Idem côté Rust : `rust-server.spec.ts` fait `cargo build --example conformance
+--features axum` puis lance le binaire (pas `cargo run`, même raison que Go).
+Sautée là où `cargo` est absent. Sur ce poste, rustup vient de Homebrew sans ses
+proxys : `cargo` n'est pas dans le `PATH`, il faut
+`~/.rustup/toolchains/stable-aarch64-apple-darwin/bin` devant.
 
 ## 7. Ce qui reste
 

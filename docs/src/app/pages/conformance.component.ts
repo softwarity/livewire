@@ -64,6 +64,14 @@ interface Scenario {
         <span class="server-name">Go</span>
         <span class="server-desc">Over a real socket, against a compiled binary, under <code>-race</code>.</span>
       </div>
+      <div class="server-card">
+        <span class="server-name">Quarkus</span>
+        <span class="server-desc">Over a real socket, against the fast-jar a deployment runs.</span>
+      </div>
+      <div class="server-card">
+        <span class="server-name">Rust</span>
+        <span class="server-desc">Over a real socket, against a compiled fixture served through axum.</span>
+      </div>
     </div>
 
     <h3>The scenarios a server must pass</h3>
@@ -176,8 +184,8 @@ interface Scenario {
     <p>
       A second implementation is not started until the suite passes on the first. The
       <a routerLink="/go">Go server</a> was written against a list of scenarios that already ran green
-      against <a routerLink="/nestjs">NestJS</a>, and the <a routerLink="/quarkus">Quarkus server</a>
-      against both — which turns "does it behave the same?" from a
+      against <a routerLink="/nestjs">NestJS</a>, the <a routerLink="/quarkus">Quarkus server</a>
+      against both, and the <a routerLink="/rust">Rust server</a> against all three — which turns "does it behave the same?" from a
       judgement call into a test run.
     </p>
 
@@ -205,7 +213,8 @@ for (const scenario of SCENARIOS) {
 
   protected readonly run = `npm test          # protocol, mock, nestjs, angular
 cd go && go test -race ./...
-cd quarkus && ./mvnw verify`;
+cd quarkus && ./mvnw verify
+cd rust && cargo test --all-features`;
 
   /** The client half, mirroring `CLIENT_SCENARIOS`. */
   protected readonly clientScenarios: Scenario[] = [

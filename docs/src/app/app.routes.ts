@@ -27,6 +27,10 @@ export const routes: Routes = [
     loadComponent: () => import('./pages/quarkus.component').then((m) => m.QuarkusComponent),
   },
   {
+    path: 'rust',
+    loadComponent: () => import('./pages/rust.component').then((m) => m.RustComponent),
+  },
+  {
     path: 'angular',
     loadComponent: () => import('./pages/angular.component').then((m) => m.AngularComponent),
   },

@@ -2,9 +2,11 @@ name: Create Tag/Release
 run-name: ${{ github.actor }} release ${{ github.repository }}
 
 # One run publishes everything. The wire contract is described in every package,
-# in the Go module and in the Quarkus server, so they carry one version between
-# them: the npm packages and the Maven artifact go out under `v1.2.3`, and
-# `go/v1.2.3` is what `go get` looks for on a module in a subdirectory. Posting one
+# in the Go module, in the Quarkus server and in the Rust crate, so they carry one
+# version between them: the npm packages, the Maven artifact and the crate go out
+# under `v1.2.3` (cargo fetches the crate from git under that tag, and from
+# crates.io when a token is there), and `go/v1.2.3` is what `go get` looks for on
+# a module in a subdirectory. Posting one
 # without the other is how a server and a client end up disagreeing about the
 # protocol they share.
 #
@@ -53,6 +55,11 @@ jobs:
           server-password: MAVEN_CENTRAL_TOKEN
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      # And the Rust fixture, which the suite builds with cargo.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       # Checked before the build and the tests: a token that expired would
       # otherwise be found ten minutes later, by the publish step.
@@ -102,7 +109,7 @@ jobs:
       - name: Stage the version, and the lockfiles that record it
         run: |
           npm install --package-lock-only --ignore-scripts --prefix docs
-          git add packages/*/package.json package-lock.json docs/package-lock.json quarkus/pom.xml quarkus/*/pom.xml
+          git add packages/*/package.json package-lock.json docs/package-lock.json quarkus/pom.xml quarkus/*/pom.xml rust/Cargo.toml rust/Cargo.lock
 
       - id: release
         uses: softwarity/release-flow@v1
@@ -113,6 +120,9 @@ jobs:
           MAVEN_CENTRAL_USERNAME: ${{ vars.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          # Absent today: the crate is then fetched from git under the tag, and
+          # publish.sh says so rather than failing.
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       # Go has no registry: the tag is the publication, and a module in a
       # subdirectory is fetched under `go/vX.Y.Z`. Same commit, same number.

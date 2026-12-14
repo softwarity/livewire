@@ -17,7 +17,7 @@
 Livewire keeps a screen in step with what a database holds, over one WebSocket,
 without asking the browser to maintain the list itself.
 
-The server says what a list is — in NestJS, Go or Quarkus, the same four answers:
+The server says what a list is — in NestJS, Go, Quarkus or Rust, the same four answers:
 
 ```ts
 // NestJS
@@ -50,6 +50,17 @@ public class MessagesSource implements Source<MessageQuery> {
     public Multi<?> wake() { … }                        // what makes it read again
     public String key(MessageQuery q) { … }             // what two identical questions share
     public Window read(MessageQuery q) { … }            // the window as it stands, on a worker
+}
+```
+
+```rust
+// Rust
+impl Source for Messages {
+    type Query = MessageQuery;
+    fn read_query(&self, raw: &Value, opening: &Opening) -> Result<MessageQuery, String> { … } // the trust boundary
+    fn wake(&self, q: &MessageQuery) -> Wake { … }                                         // what makes it read again
+    fn key(&self, q: &MessageQuery) -> String { … }                                        // what two identical questions share
+    async fn read(&self, q: &MessageQuery) -> Result<Window, livewire::Error> { … }        // the window as it stands
 }
 ```
 
@@ -86,9 +97,11 @@ operation, and the sort order stays in the database where it was written.
 | [`@softwarity/livewire-mock`](./packages/mock) | an in-memory server, and the [conformance scenarios](./packages/mock/src/conformance.ts) every server passes |
 | [`github.com/softwarity/livewire/go`](./go) | server implementation for Go |
 | [`io.softwarity:quarkus-livewire`](./quarkus) | server implementation for Quarkus |
+| [`softwarity-livewire`](./rust) | server implementation for Rust, on Tokio, over any socket that carries text |
 
 Everything npm ships carries one version; the Go module is tagged `go/vX.Y.Z`
-in the same release, and the Quarkus library carries that number too.
+in the same release, and the Quarkus library and the Rust crate carry that
+number too (the crate is fetched from git under the tag `vX.Y.Z`).
 
 ## What it is not
 
@@ -108,7 +121,7 @@ in the page, with every frame shown both ways.
 
 ## Status
 
-Extracted from a service in production. The protocol is specified, and four
+Extracted from a service in production. The protocol is specified, and five
 server implementations pass the same nineteen conformance scenarios — in-memory,
-NestJS, Go and Quarkus. Published: npm, the Go module proxy and Maven Central. See [TODO.md](./TODO.md) for what is
+NestJS, Go, Quarkus and Rust. Published: npm, the Go module proxy and Maven Central. See [TODO.md](./TODO.md) for what is
 done, what is next, and why in that order.

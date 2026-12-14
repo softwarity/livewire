@@ -1,0 +1,1175 @@
+//! Sockets into subscriptions, on any transport that carries text frames.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use futures_util::{FutureExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+
+use crate::Error;
+use crate::opening::Opening;
+use crate::patch::{patch_of, signature_of, snapshot_of};
+use crate::protocol::{
+    ACK_EVENT, AckFrame, COMMAND_EVENT, ErrorFrame, NOT_AUTHORISED, NOTIFY_EVENT, NotifyFrame,
+    SUBSCRIBE_EVENT, UNSUBSCRIBE_EVENT, UPDATE_EVENT, Window, text_of,
+};
+use crate::window::{Refused, Registry, Watching, lock};
+
+/// How many frames may wait for a slow socket before the subscriptions of that
+/// socket wait too. A subscription that waits skips the windows superseded
+/// meanwhile, and its next patch is computed against what it really sent.
+const OUTBOX_CAPACITY: usize = 64;
+
+/// Decides from the upgrade request alone whether the socket may be used.
+type Authorize = Box<dyn Fn(&Opening) -> Result<(), String> + Send + Sync>;
+
+/// How a server is configured.
+#[derive(Default)]
+pub struct Options {
+    authorize: Option<Authorize>,
+}
+
+impl Options {
+    /// Who may use the socket at all — SPEC §1.
+    ///
+    /// The only place the library touches the application's idea of identity.
+    /// `Err(reason)` refuses: the client is sent an `error` frame with id
+    /// `connection` and that reason, then the socket is closed with 1008. The
+    /// reason is said on the socket and not only in a close code: a refusal
+    /// arriving as a bare disconnection is indistinguishable from a network
+    /// fault.
+    ///
+    /// Without it every upgrade is accepted, which is right behind a gateway
+    /// that has already authenticated and wrong on the open internet.
+    pub fn authorize(
+        mut self,
+        authorize: impl Fn(&Opening) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.authorize = Some(Box::new(authorize));
+        self
+    }
+}
+
+/// What to do on the socket: write a text frame, or close it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outgoing {
+    /// A text frame, one JSON envelope.
+    Text(String),
+    /// Close the socket with this code and reason. Nothing follows it.
+    Close { code: u16, reason: String },
+}
+
+/// What the server has to say on one socket, in order.
+///
+/// Ends after an [`Outgoing::Close`], or once the [`Connection`] is dropped
+/// and what it had queued is drained.
+pub struct Outbox(mpsc::Receiver<Outgoing>);
+
+impl Outbox {
+    /// The next thing to do on the socket. Cancel-safe: a `select!` may drop
+    /// this future without losing a frame.
+    pub async fn next(&mut self) -> Option<Outgoing> {
+        self.0.recv().await
+    }
+}
+
+impl Stream for Outbox {
+    type Item = Outgoing;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Outgoing>> {
+        self.0.poll_recv(context)
+    }
+}
+
+/// The writing half of a socket that carries text frames: what [`serve`]
+/// needs of a transport besides the stream of frames it reads.
+pub trait TextSink: Send {
+    /// Writes one text frame. An `Err` ends the connection.
+    fn send(&mut self, text: String) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Closes the socket with this code and reason. Nothing is written after.
+    fn close(&mut self, code: u16, reason: String) -> impl Future<Output = ()> + Send;
+}
+
+struct ServerInner {
+    registry: Registry,
+    authorize: Option<Authorize>,
+    /// Every open connection, so a notification reaches all of them — SPEC
+    /// §6.2.
+    listeners: Mutex<HashMap<u64, mpsc::Sender<Outgoing>>>,
+    next: AtomicU64,
+}
+
+/// One endpoint: every subscription of every client passes through it.
+///
+/// It owns no socket. A transport calls [`open`](Server::open) with the
+/// upgrade request, feeds the [`Connection`] the text frames it reads, and
+/// writes what the [`Outbox`] gives; [`serve`] does exactly that over a
+/// `Stream` of text and a [`TextSink`]. Cheap to clone: clones are one server.
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<ServerInner>,
+}
+
+impl Server {
+    pub fn new(registry: Registry, options: Options) -> Self {
+        Server {
+            inner: Arc::new(ServerInner {
+                registry,
+                authorize: options.authorize,
+                listeners: Mutex::default(),
+                next: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// The registry this server publishes.
+    pub fn registry(&self) -> &Registry {
+        &self.inner.registry
+    }
+
+    /// A socket was opened by this upgrade request.
+    ///
+    /// If [`Options::authorize`] refuses it, the outbox holds the refusal — an
+    /// `error` frame with id `connection`, then a close with code 1008, in that
+    /// order (SPEC §1) — and the connection ignores whatever it is fed.
+    ///
+    /// Drop the [`Connection`] when the socket closes: every subscription on
+    /// it closes with it.
+    pub fn open(&self, opening: Opening) -> (Connection, Outbox) {
+        let (outbox, receiver) = mpsc::channel(OUTBOX_CAPACITY);
+
+        if let Some(authorize) = &self.inner.authorize
+            && let Err(reason) = authorize(&opening)
+        {
+            tracing::warn!(%reason, "socket refused");
+            // The frame first, then the close: a proxy that drops the close
+            // code would otherwise leave the client nothing to explain itself.
+            let _ = outbox.try_send(Outgoing::Text(text_of(
+                UPDATE_EVENT,
+                ErrorFrame::new("connection", &reason),
+            )));
+            let _ = outbox.try_send(Outgoing::Close {
+                code: NOT_AUTHORISED,
+                reason: "Not authorised".to_owned(),
+            });
+            return (Connection { inner: None }, Outbox(receiver));
+        }
+
+        let number = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.listeners).insert(number, outbox.clone());
+        let inner = Arc::new(ConnectionInner {
+            server: self.clone(),
+            number,
+            opening: Arc::new(opening),
+            outbox,
+            subscriptions: Mutex::default(),
+            generation: AtomicU64::new(0),
+        });
+        (Connection { inner: Some(inner) }, Outbox(receiver))
+    }
+
+    /// Tells every open connection that something happened — SPEC §6.2.
+    ///
+    /// An event, not a window: nothing here is applied to a list, and a client
+    /// that does not know the topic ignores it. A socket whose outbox is full
+    /// misses it, as a reader arriving late would.
+    pub fn notify(&self, topic: &str, payload: Option<Value>) {
+        let text = text_of(
+            NOTIFY_EVENT,
+            NotifyFrame {
+                topic,
+                payload: payload.as_ref(),
+            },
+        );
+        for (number, outbox) in lock(&self.inner.listeners).iter() {
+            if outbox.try_send(Outgoing::Text(text.clone())).is_err() {
+                tracing::warn!(topic, connection = number, "could not notify");
+            }
+        }
+    }
+}
+
+/// One subscription: which generation of its id it is, and the task that
+/// publishes it.
+struct Subscription {
+    generation: u64,
+    task: AbortHandle,
+}
+
+struct ConnectionInner {
+    server: Server,
+    number: u64,
+    /// Who is asking, for every subscription of this socket — SPEC §5.5.
+    opening: Arc<Opening>,
+    outbox: mpsc::Sender<Outgoing>,
+    subscriptions: Mutex<HashMap<String, Subscription>>,
+    generation: AtomicU64,
+}
+
+/// One socket and the subscriptions open on it.
+///
+/// Feed it every text frame the socket reads, with [`receive`](Connection::receive);
+/// drop it when the socket closes.
+pub struct Connection {
+    /// `None` for a refused socket: it ignores everything.
+    inner: Option<Arc<ConnectionInner>>,
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    event: String,
+    data: Value,
+}
+
+impl Connection {
+    /// Whether the socket was refused (SPEC §1).
+    pub fn is_refused(&self) -> bool {
+        self.inner.is_none()
+    }
+
+    /// The request that opened the socket. `None` for a refused one.
+    pub fn opening(&self) -> Option<&Opening> {
+        self.inner.as_deref().map(|inner| &*inner.opening)
+    }
+
+    /// One text frame the socket read.
+    ///
+    /// Never waits: what it answers goes to the outbox. Must be called inside
+    /// a Tokio runtime, which runs the reads, the subscriptions and the
+    /// commands it starts.
+    pub fn receive(&self, text: &str) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let Ok(envelope) = serde_json::from_str::<Envelope>(text) else {
+            // Unreadable: ignored, and the socket stays up (SPEC §2).
+            return;
+        };
+        if !envelope.data.is_object() {
+            return;
+        }
+        match envelope.event.as_str() {
+            SUBSCRIBE_EVENT => inner.on_subscribe(&envelope.data),
+            UNSUBSCRIBE_EVENT => inner.on_unsubscribe(&envelope.data),
+            COMMAND_EVENT => inner.on_command(envelope.data),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Connection {
+    /// The socket closed: every subscription on it closes.
+    fn drop(&mut self) {
+        if let Some(inner) = &self.inner {
+            lock(&inner.server.inner.listeners).remove(&inner.number);
+            let closing: Vec<Subscription> = lock(&inner.subscriptions)
+                .drain()
+                .map(|(_, subscription)| subscription)
+                .collect();
+            for subscription in closing {
+                subscription.task.abort();
+            }
+        }
+    }
+}
+
+/// A frame's id: a non-empty string, or nothing to answer under (SPEC §2.1).
+fn id_of(data: &Value) -> Option<&str> {
+    data.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+impl ConnectionInner {
+    fn on_subscribe(self: &Arc<Self>, data: &Value) {
+        let Some(id) = id_of(data) else {
+            // No id, nothing to answer under: ignored in silence.
+            return;
+        };
+        let topic = data
+            .get("topic")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let query = data.get("query").unwrap_or(&Value::Null);
+
+        let watching = match self
+            .server
+            .inner
+            .registry
+            .watch(topic, query, &self.opening)
+        {
+            Ok(watching) => watching,
+            Err(refused) => {
+                let reason = match refused {
+                    Refused::NoTopic => format!("No topic '{topic}'"),
+                    Refused::Query(reason) => reason,
+                };
+                self.post(text_of(UPDATE_EVENT, ErrorFrame::new(id, &reason)));
+                return;
+            }
+        };
+
+        // Replaces whatever was open under this id: the same id twice is a
+        // window that moved, and two live windows feeding one list would
+        // interleave their frames into it (SPEC §3.2). Under the lock, so the
+        // new task cannot publish before it is the one the id names, and the
+        // old one, checking under the same lock, never publishes again.
+        let replaced = {
+            let mut subscriptions = lock(&self.subscriptions);
+            let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+            let task = tokio::spawn(publish(
+                Arc::clone(self),
+                id.to_owned(),
+                generation,
+                watching,
+            ));
+            subscriptions.insert(
+                id.to_owned(),
+                Subscription {
+                    generation,
+                    task: task.abort_handle(),
+                },
+            )
+        };
+        if let Some(replaced) = replaced {
+            replaced.task.abort();
+        }
+    }
+
+    fn on_unsubscribe(&self, data: &Value) {
+        let Some(id) = id_of(data) else {
+            return;
+        };
+        // An unknown id is ignored; the other subscriptions are untouched.
+        let closed = lock(&self.subscriptions).remove(id);
+        if let Some(closed) = closed {
+            closed.task.abort();
+        }
+    }
+
+    /// Does what was asked and answers exactly one ack — SPEC §6.1.
+    ///
+    /// Whatever happens: done, refused, a name nothing handles, or a handler
+    /// that panicked. A client that hears nothing back cannot tell a slow
+    /// write from a lost frame.
+    fn on_command(self: &Arc<Self>, data: Value) {
+        let Some(id) = id_of(&data).map(str::to_owned) else {
+            // No id, nothing to answer under — SPEC §2.1.
+            return;
+        };
+        let name = data.get("name").and_then(Value::as_str).unwrap_or_default();
+        let Some(command) = self.server.inner.registry.command(name) else {
+            self.post(ack_of(&id, Err(format!("No command '{name}'"))));
+            return;
+        };
+
+        let payload = data.get("payload").cloned().unwrap_or(Value::Null);
+        let opening = Arc::clone(&self.opening);
+        let name = name.to_owned();
+        let connection = Arc::clone(self);
+        tokio::spawn(async move {
+            let done = AssertUnwindSafe(async { command(payload, opening).await })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(format!("Command '{name}' failed")));
+            if let Err(reason) = &done {
+                tracing::warn!(name, %reason, "command refused");
+            }
+            // The socket may be gone by now: then nobody is left to tell.
+            let _ = connection
+                .outbox
+                .send(Outgoing::Text(ack_of(&id, done)))
+                .await;
+        });
+    }
+
+    /// Queues a frame from a caller that cannot wait: the frame reading loop
+    /// must never block on the outbox it is the one to drain.
+    fn post(&self, text: String) {
+        if let Err(mpsc::error::TrySendError::Full(frame)) =
+            self.outbox.try_send(Outgoing::Text(text))
+        {
+            let outbox = self.outbox.clone();
+            tokio::spawn(async move {
+                let _ = outbox.send(frame).await;
+            });
+        }
+    }
+
+    /// Sends a subscription's frame, if that subscription is still the one
+    /// its id names. Answers false when it is not, or the socket is gone.
+    async fn deliver(&self, id: &str, generation: u64, text: String) -> bool {
+        // Room first, without the lock: a slow socket makes this wait, and the
+        // windows superseded meanwhile are skipped.
+        let Ok(permit) = self.outbox.reserve().await else {
+            return false;
+        };
+        let subscriptions = lock(&self.subscriptions);
+        match subscriptions.get(id) {
+            Some(current) if current.generation == generation => {
+                permit.send(Outgoing::Text(text));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn ack_of(id: &str, done: Result<Option<Value>, String>) -> String {
+    let frame = match done {
+        Ok(result) => AckFrame {
+            id,
+            ok: true,
+            result,
+            reason: None,
+        },
+        Err(reason) => AckFrame {
+            id,
+            ok: false,
+            result: None,
+            reason: Some(reason),
+        },
+    };
+    text_of(ACK_EVENT, frame)
+}
+
+/// Turns a shared read's windows into what this one subscription has not seen,
+/// and sends them.
+///
+/// Per subscription rather than per window because only here is it known what
+/// actually went down the socket: a screen that joins mid-stream gets a
+/// snapshot, and its patches are computed against the rows it holds.
+async fn publish(
+    connection: Arc<ConnectionInner>,
+    id: String,
+    generation: u64,
+    mut watching: Watching,
+) {
+    let mut sent: Option<Arc<Window>> = None;
+    let mut sequence = 0;
+
+    loop {
+        let current = watching.published.borrow_and_update().clone();
+        if let Some(window) = current {
+            // What this client holds already, frame for frame: nothing to say
+            // (SPEC §5.3), even if the read went somewhere and came back.
+            let unchanged = sent
+                .as_ref()
+                .is_some_and(|before| signature_of(before) == signature_of(&window));
+            if !unchanged {
+                sequence += 1;
+                let text = match &sent {
+                    None => text_of(UPDATE_EVENT, snapshot_of(&id, &window, sequence)),
+                    Some(before) => {
+                        text_of(UPDATE_EVENT, patch_of(&id, &before.rows, &window, sequence))
+                    }
+                };
+                if !connection.deliver(&id, generation, text).await {
+                    return;
+                }
+                sent = Some(window);
+            }
+        }
+        if watching.published.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Serves one socket until it closes: reads text frames from `incoming`,
+/// writes what the server answers to `outgoing`.
+///
+/// `opening` is the upgrade request of that socket; `incoming` ends when the
+/// socket closes. Binary frames, pings and pongs are the transport's business
+/// and never reach here. Returns once the socket is closed, from either side;
+/// every subscription of it is closed by then.
+///
+/// ```ignore
+/// // Any transport: here, a socket that splits into a stream and a sink.
+/// let (writer, reader) = socket.split();
+/// livewire::serve(&server, opening, reader.filter_map(text_of), Writer(writer)).await;
+/// ```
+pub async fn serve<I, O>(server: &Server, opening: Opening, incoming: I, mut outgoing: O)
+where
+    I: Stream<Item = String> + Send,
+    O: TextSink,
+{
+    let (connection, mut outbox) = server.open(opening);
+    let mut incoming = pin!(incoming);
+
+    loop {
+        tokio::select! {
+            // What the server has to say first: a refusal is written before
+            // anything is read.
+            biased;
+            next = outbox.next() => match next {
+                Some(Outgoing::Text(text)) => {
+                    if let Err(error) = outgoing.send(text).await {
+                        tracing::debug!(%error, "socket write failed");
+                        break;
+                    }
+                }
+                Some(Outgoing::Close { code, reason }) => {
+                    outgoing.close(code, reason).await;
+                    break;
+                }
+                None => break,
+            },
+            frame = incoming.next() => match frame {
+                Some(text) => connection.receive(&text),
+                None => break,
+            },
+        }
+    }
+    drop(connection);
+}
+
+// Mirrors go/server_test.go — but with no socket at all: the connection is fed
+// frames and its outbox read, which is the whole of what a transport does.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Row;
+    use crate::window::{Signal, Source, Wake};
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// A source driven by hand, so a test decides when the window moves.
+    #[derive(Clone)]
+    struct Manual {
+        window: Arc<Mutex<Window>>,
+        queries: Arc<Mutex<Vec<String>>>,
+        changes: Signal,
+    }
+
+    impl Manual {
+        fn new() -> Self {
+            Manual {
+                window: Arc::new(Mutex::new(Window::default())),
+                queries: Arc::default(),
+                changes: Signal::new(),
+            }
+        }
+
+        fn move_to(&self, rows: Vec<Row>) {
+            *lock(&self.window) = Window::new(rows);
+            self.changes.notify();
+        }
+
+        fn asked(&self) -> Vec<String> {
+            lock(&self.queries).clone()
+        }
+    }
+
+    impl Source for Manual {
+        type Query = String;
+
+        fn read_query(&self, raw: &Value, _opening: &Opening) -> Result<String, String> {
+            Ok(crate::query::text(raw, "q").unwrap_or_default())
+        }
+
+        fn key(&self, query: &String) -> String {
+            query.clone()
+        }
+
+        fn wake(&self, _query: &String) -> Wake {
+            self.changes.wake()
+        }
+
+        async fn read(&self, query: &String) -> Result<Window, Error> {
+            lock(&self.queries).push(query.clone());
+            Ok(lock(&self.window).clone())
+        }
+    }
+
+    /// Answers by who opened the socket: the `x-caller` header.
+    struct Mine;
+
+    impl Source for Mine {
+        type Query = String;
+
+        fn read_query(&self, _raw: &Value, opening: &Opening) -> Result<String, String> {
+            Ok(opening.header("x-caller").unwrap_or("anonymous").to_owned())
+        }
+
+        fn key(&self, caller: &String) -> String {
+            caller.clone()
+        }
+
+        fn wake(&self, _caller: &String) -> Wake {
+            Wake::never()
+        }
+
+        async fn read(&self, caller: &String) -> Result<Window, Error> {
+            Ok(Window::new(vec![Row::new(caller.clone(), "v1")]))
+        }
+    }
+
+    struct Client {
+        connection: Connection,
+        outbox: Outbox,
+    }
+
+    impl Client {
+        fn send(&self, event: &str, data: Value) {
+            self.connection
+                .receive(&json!({ "event": event, "data": data }).to_string());
+        }
+
+        fn raw(&self, text: &str) {
+            self.connection.receive(text);
+        }
+
+        /// The next frame, as `(event, data)`.
+        async fn frame(&mut self) -> (String, Value) {
+            match timeout(Duration::from_secs(2), self.outbox.next()).await {
+                Ok(Some(Outgoing::Text(text))) => {
+                    let envelope: Value = serde_json::from_str(&text).unwrap();
+                    (
+                        envelope["event"].as_str().unwrap().to_owned(),
+                        envelope["data"].clone(),
+                    )
+                }
+                other => panic!("expected a frame, got {other:?}"),
+            }
+        }
+
+        /// The next update frame.
+        async fn update(&mut self) -> Value {
+            let (event, data) = self.frame().await;
+            assert_eq!(event, UPDATE_EVENT, "{data}");
+            data
+        }
+
+        async fn nothing(&mut self, within: Duration) {
+            if let Ok(next) = timeout(within, self.outbox.next()).await {
+                panic!("expected silence, got {next:?}");
+            }
+        }
+    }
+
+    fn server_of(options: Options) -> (Server, Manual) {
+        let registry = Registry::with_coalesce(Duration::from_millis(10));
+        let source = Manual::new();
+        registry.register("rows", source.clone());
+        registry.register("mine", Mine);
+        (Server::new(registry, options), source)
+    }
+
+    fn client_of(server: &Server) -> Client {
+        let (connection, outbox) = server.open(Opening::default());
+        Client { connection, outbox }
+    }
+
+    fn setup() -> (Server, Manual, Client) {
+        let (server, source) = server_of(Options::default());
+        let client = client_of(&server);
+        (server, source, client)
+    }
+
+    #[tokio::test]
+    async fn snapshot_then_patches_numbered_from_one() {
+        let (_server, source, mut client) = setup();
+
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "a", "topic": "rows", "query": {"q": "x"}}),
+        );
+        let first = client.update().await;
+        assert_eq!(
+            (first["type"].as_str(), first["sequence"].as_u64()),
+            (Some("snapshot"), Some(1))
+        );
+
+        source.move_to(vec![Row::new("r1", "v1")]);
+        let second = client.update().await;
+        assert_eq!(
+            (second["type"].as_str(), second["sequence"].as_u64()),
+            (Some("patch"), Some(2))
+        );
+        assert_eq!(second["upserted"][0]["id"], "r1");
+    }
+
+    #[tokio::test]
+    async fn the_source_is_handed_what_the_client_asked() {
+        let (_server, source, mut client) = setup();
+
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "a", "topic": "rows", "query": {"q": "hello"}}),
+        );
+        client.update().await;
+
+        assert_eq!(source.asked().first().map(String::as_str), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_topic_answers_an_error_and_opens_nothing() {
+        let (server, _source, mut client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "nope"}));
+        let frame = client.update().await;
+
+        assert_eq!(
+            frame,
+            json!({"id": "a", "type": "error", "reason": "No topic 'nope'"})
+        );
+        assert_eq!(server.registry().reads_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_with_no_id_is_ignored() {
+        let (_server, _source, mut client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"topic": "rows"}));
+        client.send(SUBSCRIBE_EVENT, json!({"id": "", "topic": "rows"}));
+        client.send(SUBSCRIBE_EVENT, json!({"id": 7, "topic": "rows"}));
+
+        client.nothing(Duration::from_millis(150)).await;
+    }
+
+    // SPEC §2: unreadable frames are ignored, and the socket stays up.
+    #[tokio::test]
+    async fn an_unreadable_frame_is_ignored() {
+        let (_server, _source, mut client) = setup();
+
+        client.raw("{not json at all");
+        client.raw(r#""a string, not an envelope""#);
+        client.raw(r#"{"event":"subscribe","data":"a string, not an object"}"#);
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+
+        assert_eq!(client.update().await["type"], "snapshot");
+    }
+
+    // SPEC §3.2: subscribing under an open id replaces it, and the sequence
+    // restarts. Getting this wrong leaves two windows feeding one list.
+    #[tokio::test]
+    async fn resubscribing_under_the_same_id_restarts_the_sequence() {
+        let (server, source, mut client) = setup();
+
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "a", "topic": "rows", "query": {"q": "1"}}),
+        );
+        client.update().await;
+        source.move_to(vec![Row::new("r1", "v1")]);
+        client.update().await;
+
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "a", "topic": "rows", "query": {"q": "2"}}),
+        );
+        let frame = client.update().await;
+        assert_eq!(
+            (frame["type"].as_str(), frame["sequence"].as_u64()),
+            (Some("snapshot"), Some(1))
+        );
+
+        // The first read was left: only the second question is still read.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(server.registry().reads_running(), 1);
+        source.move_to(vec![Row::new("r2", "v1")]);
+        let patch = client.update().await;
+        assert_eq!(
+            (patch["type"].as_str(), patch["sequence"].as_u64()),
+            (Some("patch"), Some(2))
+        );
+        client.nothing(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_stops_the_frames() {
+        let (server, source, mut client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        client.update().await;
+
+        client.send(UNSUBSCRIBE_EVENT, json!({"id": "a"}));
+        source.move_to(vec![Row::new("r1", "v1")]);
+
+        client.nothing(Duration::from_millis(150)).await;
+        assert_eq!(server.registry().reads_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_an_unknown_id_is_ignored() {
+        let (_server, _source, mut client) = setup();
+
+        client.send(UNSUBSCRIBE_EVENT, json!({"id": "never"}));
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+
+        assert_eq!(client.update().await["type"], "snapshot");
+    }
+
+    #[tokio::test]
+    async fn other_subscriptions_are_left_alone() {
+        let (_server, source, mut client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        client.update().await;
+        client.send(SUBSCRIBE_EVENT, json!({"id": "b", "topic": "rows"}));
+        client.update().await;
+
+        client.send(UNSUBSCRIBE_EVENT, json!({"id": "a"}));
+        source.move_to(vec![Row::new("r1", "v1")]);
+
+        // One patch, for `b` alone.
+        let frame = client.update().await;
+        assert_eq!(
+            (frame["id"].as_str(), frame["type"].as_str()),
+            (Some("b"), Some("patch"))
+        );
+        client.nothing(Duration::from_millis(100)).await;
+    }
+
+    // A client that arrives mid-stream gets a snapshot, and its patches are
+    // computed against the rows it holds.
+    #[tokio::test]
+    async fn a_late_subscription_gets_a_snapshot_of_where_things_are() {
+        let (_server, source, mut client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "early", "topic": "rows"}));
+        client.update().await;
+        source.move_to(vec![Row::new("r1", "v1")]);
+        client.update().await;
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "late", "topic": "rows"}));
+        let frame = client.update().await;
+        assert_eq!(
+            (frame["type"].as_str(), frame["id"].as_str()),
+            (Some("snapshot"), Some("late"))
+        );
+        assert_eq!(frame["rows"], json!([{"id": "r1", "updatedAt": "v1"}]));
+    }
+
+    // SPEC §1: the frame first, then the close. A refusal arriving as a bare
+    // disconnection cannot be told from a network fault.
+    #[tokio::test]
+    async fn a_refused_socket_is_told_why_before_it_is_closed() {
+        let (server, _source) =
+            server_of(
+                Options::default().authorize(|opening| match opening.cookie("session") {
+                    Some("valid") => Ok(()),
+                    _ => Err("no role for you".to_owned()),
+                }),
+            );
+        let (connection, mut outbox) = server.open(Opening::default());
+        assert!(connection.is_refused());
+
+        // Whatever it is fed, a refused connection opens nothing.
+        connection.receive(
+            &json!({"event": "subscribe", "data": {"id": "a", "topic": "rows"}}).to_string(),
+        );
+
+        let frame = outbox.next().await;
+        let Some(Outgoing::Text(text)) = frame else {
+            panic!("{frame:?}")
+        };
+        let envelope: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            envelope,
+            json!({"event": "update", "data": {"id": "connection", "type": "error", "reason": "no role for you"}})
+        );
+        assert_eq!(
+            outbox.next().await,
+            Some(Outgoing::Close {
+                code: NOT_AUTHORISED,
+                reason: "Not authorised".into()
+            })
+        );
+        drop(connection);
+        assert_eq!(outbox.next().await, None);
+
+        let welcome = http::Request::get("/ws")
+            .header("cookie", "session=valid")
+            .body(())
+            .unwrap();
+        let (accepted, _outbox) = server.open(welcome.into());
+        assert!(!accepted.is_refused());
+    }
+
+    // SPEC §5.5: who is asking comes from the upgrade request, whatever the
+    // query says, and two callers never share a window.
+    #[tokio::test]
+    async fn a_source_answers_by_who_opened_the_socket() {
+        let (server, _source) = server_of(Options::default());
+        let opened_by = |caller: &str| {
+            let request = http::Request::get("/ws")
+                .header("x-caller", caller)
+                .body(())
+                .unwrap();
+            let (connection, outbox) = server.open(request.into());
+            Client { connection, outbox }
+        };
+        let mut alice = opened_by("alice");
+        let mut bob = opened_by("bob");
+
+        alice.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "m", "topic": "mine", "query": {"caller": "mallory"}}),
+        );
+        bob.send(SUBSCRIBE_EVENT, json!({"id": "m", "topic": "mine"}));
+
+        assert_eq!(alice.update().await["rows"][0]["id"], "alice");
+        assert_eq!(bob.update().await["rows"][0]["id"], "bob");
+        assert_eq!(server.registry().reads_running(), 2);
+    }
+
+    #[tokio::test]
+    async fn closing_the_socket_closes_its_subscriptions() {
+        let (server, _source, client) = setup();
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "b", "topic": "rows", "query": {"q": "other"}}),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(server.registry().reads_running(), 2);
+
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(server.registry().reads_running(), 0);
+    }
+
+    // ── Level 2, SPEC §6.
+
+    fn with_commands(server: &Server) {
+        server
+            .registry()
+            .handle("double", |payload, _opening| async move {
+                let number = payload["n"].as_i64().ok_or("n is not a number")?;
+                Ok(Some(json!(number * 2)))
+            });
+        server
+            .registry()
+            .handle("whoami", |_payload, opening: Arc<Opening>| async move {
+                Ok(Some(json!(opening.header("x-caller"))))
+            });
+        server
+            .registry()
+            .handle("explode", |_payload, _opening| async move {
+                if true {
+                    panic!("the handler blew up");
+                }
+                Ok(None)
+            });
+        let notifier = server.clone();
+        server
+            .registry()
+            .handle("announce", move |_payload, _opening| {
+                let notifier = notifier.clone();
+                async move {
+                    notifier.notify("announcements", Some(json!({"said": "something happened"})));
+                    Ok(None)
+                }
+            });
+    }
+
+    async fn ack(client: &mut Client) -> Value {
+        let (event, data) = client.frame().await;
+        assert_eq!(event, ACK_EVENT, "{data}");
+        data
+    }
+
+    #[tokio::test]
+    async fn a_command_is_answered_by_exactly_one_ack_carrying_its_result() {
+        let (server, _source, mut client) = setup();
+        with_commands(&server);
+
+        client.send(
+            COMMAND_EVENT,
+            json!({"id": "c-1", "name": "double", "payload": {"n": 21}}),
+        );
+
+        assert_eq!(
+            ack(&mut client).await,
+            json!({"id": "c-1", "ok": true, "result": 42})
+        );
+        client.nothing(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_carries_its_reason() {
+        let (server, _source, mut client) = setup();
+        with_commands(&server);
+
+        client.send(
+            COMMAND_EVENT,
+            json!({"id": "c-2", "name": "double", "payload": "nonsense"}),
+        );
+
+        assert_eq!(
+            ack(&mut client).await,
+            json!({"id": "c-2", "ok": false, "reason": "n is not a number"})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_command_is_refused_with_a_reason() {
+        let (_server, _source, mut client) = setup();
+
+        client.send(
+            COMMAND_EVENT,
+            json!({"id": "c-3", "name": "no-such-command"}),
+        );
+
+        assert_eq!(
+            ack(&mut client).await,
+            json!({"id": "c-3", "ok": false, "reason": "No command 'no-such-command'"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_panics_is_still_acknowledged() {
+        let (server, _source, mut client) = setup();
+        with_commands(&server);
+
+        client.send(COMMAND_EVENT, json!({"id": "c-4", "name": "explode"}));
+
+        assert_eq!(
+            ack(&mut client).await,
+            json!({"id": "c-4", "ok": false, "reason": "Command 'explode' failed"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_knows_who_is_asking() {
+        let (server, _source) = server_of(Options::default());
+        with_commands(&server);
+        let request = http::Request::get("/ws")
+            .header("x-caller", "alice")
+            .body(())
+            .unwrap();
+        let (connection, outbox) = server.open(request.into());
+        let mut client = Client { connection, outbox };
+
+        client.send(COMMAND_EVENT, json!({"id": "c-5", "name": "whoami"}));
+
+        assert_eq!(ack(&mut client).await["result"], "alice");
+    }
+
+    #[tokio::test]
+    async fn a_command_with_no_id_is_ignored() {
+        let (server, _source, mut client) = setup();
+        with_commands(&server);
+
+        client.send(COMMAND_EVENT, json!({"name": "announce"}));
+
+        client.nothing(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_notification_reaches_every_open_socket_and_no_closed_one() {
+        let (server, _source, mut client) = setup();
+        with_commands(&server);
+        let mut other = client_of(&server);
+        let gone = client_of(&server);
+        drop(gone);
+
+        client.send(COMMAND_EVENT, json!({"id": "c-6", "name": "announce"}));
+
+        let mut seen = [client.frame().await, client.frame().await];
+        seen.sort_by(|one, two| one.0.cmp(&two.0));
+        assert_eq!(seen[0].0, ACK_EVENT);
+        assert_eq!(
+            seen[1],
+            (
+                NOTIFY_EVENT.to_owned(),
+                json!({"topic": "announcements", "payload": {"said": "something happened"}})
+            )
+        );
+        assert_eq!(other.frame().await.1["topic"], "announcements");
+        assert_eq!(lock(&server.inner.listeners).len(), 2);
+    }
+
+    // ── `serve`, over a transport made of a channel and a recorder.
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Outgoing>>>);
+
+    impl TextSink for Recorder {
+        async fn send(&mut self, text: String) -> Result<(), Error> {
+            lock(&self.0).push(Outgoing::Text(text));
+            Ok(())
+        }
+
+        async fn close(&mut self, code: u16, reason: String) {
+            lock(&self.0).push(Outgoing::Close { code, reason });
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_writes_a_refusal_then_closes() {
+        let (server, _source) =
+            server_of(Options::default().authorize(|_| Err("closed today".into())));
+        let recorder = Recorder::default();
+
+        timeout(
+            Duration::from_secs(2),
+            serve(
+                &server,
+                Opening::default(),
+                futures_util::stream::pending(),
+                recorder.clone(),
+            ),
+        )
+        .await
+        .expect("serve returned once the socket was closed");
+
+        let written = lock(&recorder.0).clone();
+        assert_eq!(written.len(), 2);
+        assert!(matches!(&written[0], Outgoing::Text(text) if text.contains("closed today")));
+        assert_eq!(
+            written[1],
+            Outgoing::Close {
+                code: NOT_AUTHORISED,
+                reason: "Not authorised".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_answers_what_it_reads_until_the_socket_closes() {
+        let (server, _source) = server_of(Options::default());
+        let recorder = Recorder::default();
+        let (frames, incoming) = mpsc::unbounded_channel::<String>();
+        let incoming = futures_util::stream::unfold(incoming, |mut incoming| async move {
+            incoming.recv().await.map(|frame| (frame, incoming))
+        });
+
+        let serving = tokio::spawn({
+            let server = server.clone();
+            let recorder = recorder.clone();
+            async move { serve(&server, Opening::default(), incoming, recorder).await }
+        });
+        frames
+            .send(json!({"event": "subscribe", "data": {"id": "a", "topic": "rows"}}).to_string())
+            .unwrap();
+        for _ in 0..200 {
+            if !lock(&recorder.0).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(server.registry().reads_running(), 1);
+
+        drop(frames);
+        timeout(Duration::from_secs(2), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.registry().reads_running(), 0);
+        assert!(matches!(&lock(&recorder.0)[0], Outgoing::Text(text) if text.contains("snapshot")));
+    }
+}

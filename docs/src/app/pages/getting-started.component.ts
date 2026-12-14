@@ -99,6 +99,11 @@ import { CodeComponent } from '../code/code.component';
         <span class="feature-title">Quarkus server</span>
         <span class="feature-desc">An annotated CDI bean per topic, read on a worker.</span>
       </a>
+      <a routerLink="/rust" class="feature-card">
+        <app-brand class="feature-icon" brand="rust" />
+        <span class="feature-title">Rust server</span>
+        <span class="feature-desc">A trait per topic, on Tokio, over any socket that carries text.</span>
+      </a>
       <a routerLink="/angular" class="feature-card">
         <app-brand class="feature-icon" brand="angular" />
         <span class="feature-title">Angular client</span>
@@ -107,7 +112,7 @@ import { CodeComponent } from '../code/code.component';
       <a routerLink="/conformance" class="feature-card">
         <mat-icon class="feature-icon">fact_check</mat-icon>
         <span class="feature-title">Conformance suite</span>
-        <span class="feature-desc">The scenarios all four servers pass, run in CI.</span>
+        <span class="feature-desc">The scenarios all five servers pass, run in CI.</span>
       </a>
       <a routerLink="/demo" class="feature-card">
         <mat-icon class="feature-icon">bolt</mat-icon>
@@ -127,6 +132,10 @@ import { CodeComponent } from '../code/code.component';
     <p>Or, for a Quarkus server:</p>
 
     <app-code lang="xml" [code]="installQuarkus" />
+
+    <p>Or, for a Rust server:</p>
+
+    <app-code lang="toml" [code]="installRust" />
 
     <h3>The server: what this list is</h3>
 
@@ -167,6 +176,17 @@ import { CodeComponent } from '../code/code.component';
           A CDI bean, found by its annotation; <code>read</code> runs on a worker, so Panache or JDBC is
           fine there. The socket opens at <code>livewire.path</code>.
           <a routerLink="/quarkus">The Quarkus server</a>.
+        </p>
+      </mat-tab>
+      <mat-tab>
+        <ng-template mat-tab-label>
+          <span class="tab-label"><app-brand brand="rust" /> Rust</span>
+        </ng-template>
+        <app-code lang="rust" [code]="sourceRust" />
+        <p>
+          Registration is explicit, and the server owns no socket: <code>serve</code> runs it over any
+          stream of text frames, and the <code>axum</code> feature adds a ready-made route.
+          <a routerLink="/rust">The Rust server</a>.
         </p>
       </mat-tab>
     </mat-tab-group>
@@ -216,7 +236,7 @@ import { CodeComponent } from '../code/code.component';
 
     <p>
       Extracted from a service in production. The protocol is specified and frozen enough to implement
-      against; four server implementations pass the same
+      against; five server implementations pass the same
       <a routerLink="/conformance">conformance suite</a>. See
       <a href="https://github.com/softwarity/livewire/blob/main/TODO.md" target="_blank" rel="noopener">TODO.md</a>
       for what is done, what is next, and why in that order.
@@ -234,6 +254,9 @@ npm install @softwarity/livewire           # the Angular client`;
     <artifactId>quarkus-livewire</artifactId>
     <version>0.4.0</version>
 </dependency>`;
+
+  protected readonly installRust = `[dependencies]
+softwarity-livewire = { git = "https://github.com/softwarity/livewire", tag = "v0.8.0" }`;
 
   protected readonly source = `@Injectable()
 @LiveTopic('messages')
@@ -317,6 +340,41 @@ public class MessagesSource implements Source<MessageQuery> {
         return Window.page(messages.window(q), messages.count(q));
     }
 }`;
+
+  protected readonly sourceRust = `struct Messages { db: Db, changes: Signal }
+
+impl Source for Messages {
+    type Query = MessageQuery;
+
+    // The trust boundary: what arrives is JSON off a socket.
+    fn read_query(&self, raw: &Value, _opening: &Opening) -> Result<MessageQuery, String> {
+        Ok(MessageQuery {
+            search: query::text(raw, "search"),
+            offset: query::whole(raw, "offset", 0),
+            limit: query::limit(raw, "limit", 50),
+        })
+    }
+
+    // What two identical questions share, so they share one read.
+    fn key(&self, q: &MessageQuery) -> String {
+        format!("{:?}|{}|{}", q.search, q.offset, q.limit)
+    }
+
+    // What makes it read again.
+    fn wake(&self, _q: &MessageQuery) -> Wake {
+        self.changes.wake()
+    }
+
+    // The window as it stands. Whole, never a delta.
+    async fn read(&self, q: &MessageQuery) -> Result<Window, livewire::Error> {
+        let (rows, total) = self.db.page(q).await?;
+        Ok(Window::new(rows).total(total))
+    }
+}
+
+let registry = Registry::new();
+registry.register("messages", Messages { db, changes });
+let app = Router::new().route("/ws", livewire::axum::route(Server::new(registry, Options::default())));`;
 
   protected readonly provide = `// app.config.ts
 providers: [provideLivewire({ path: '/my-service/ws' })]`;

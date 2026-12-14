@@ -9,7 +9,7 @@
  *
  *   node scripts/version-all.mjs 0.2.0
  *
- * The Maven poms of quarkus/ follow the same number.
+ * The Maven poms of quarkus/ and the Rust crate of rust/ follow the same number.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,4 +65,22 @@ for (const pom of ['quarkus/pom.xml', 'quarkus/runtime/pom.xml', 'quarkus/confor
   }
   writeFileSync(pom, after);
   console.log(`${pom} → ${version}`);
+}
+
+// The Rust crate: the `version` of its [package] table, and the entry of that package in its
+// lockfile - left behind, `cargo build --locked` would refuse the lockfile. Only those two: a
+// dependency's version is never touched.
+const CRATE = 'softwarity-livewire';
+const cargoEdits = [
+  ['rust/Cargo.toml', /(\[package\]\s*\nname = "softwarity-livewire"\s*\nversion = ")[^"]+(")/],
+  ['rust/Cargo.lock', /(\[\[package\]\]\s*\nname = "softwarity-livewire"\s*\nversion = ")[^"]+(")/],
+];
+for (const [path, pattern] of cargoEdits.filter(([path]) => existsSync(path))) {
+  const before = readFileSync(path, 'utf8');
+  if (!pattern.test(before)) {
+    console.error(`${path}: no version of ${CRATE} to set`);
+    process.exit(1);
+  }
+  writeFileSync(path, before.replace(pattern, `$1${version}$2`));
+  console.log(`${path} → ${version}`);
 }

@@ -1,0 +1,50 @@
+[package]
+name = "softwarity-livewire"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Live query synchronisation over one WebSocket: a client subscribes to a question, receives its answer, then every answer after it. The Rust server of the Livewire protocol."
+license = "Apache-2.0"
+repository = "https://github.com/softwarity/livewire"
+homepage = "https://softwarity.github.io/livewire/"
+documentation = "https://docs.rs/softwarity-livewire"
+readme = "README.md"
+keywords = ["websocket", "live-query", "realtime", "subscription", "pagination"]
+categories = ["web-programming::websocket", "asynchronous"]
+# The conformance fixture and the tests stay in the repository.
+exclude = ["/examples", "/tests"]
+
+[lib]
+# `use livewire::…`: the package name carries the organisation, the library
+# does not need to.
+name = "livewire"
+
+[features]
+# An adapter for axum's WebSocket upgrade. The core does not need it: it runs on
+# any transport that carries text frames (see `serve` and `Server::open`).
+axum = ["dep:axum"]
+
+[dependencies]
+futures-util = "0.3.34"
+http = "1.6.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1.45"
+axum = { version = "0.8.9", optional = true, default-features = false, features = ["ws"] }
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["ws", "tokio", "http1"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio-tungstenite = "0.30.0"
+
+[[example]]
+name = "conformance"
+required-features = ["axum"]
+
+[[test]]
+name = "axum"
+required-features = ["axum"]
+
+[package.metadata.docs.rs]
+all-features = true

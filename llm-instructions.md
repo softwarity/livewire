@@ -31,6 +31,7 @@ contradicts one of them, it is the change that is wrong.
 | A short list, a settings row, a counter (NestJS) | `SingleWindowSource` | [2](#2-server--nestjs) |
 | Anything whose question is not a page of a list (NestJS) | `WindowedSource<Q>` | [2](#2-server--nestjs) |
 | The same, on a Go backend | `livewire.Source` | [3](#3-server--go) |
+| The same, on a Rust backend | `livewire::Source` | [3b](#3b-server--rust) |
 | The screen that shows a long list | `LiveWindowDataSource` | [4](#4-client--angular) |
 | The screen that shows a short list | `liveLabels` or `LiveTopic.open` | [4](#4-client--angular) |
 | A demo, a test, or a screen with no backend yet | `MockServer` | [5](#5-no-backend-yet) |
@@ -42,6 +43,11 @@ npm install @softwarity/nestjs-livewire     # NestJS server
 npm install @softwarity/livewire            # Angular client
 npm install -D @softwarity/livewire-mock    # in-memory server, for tests and demos
 go get github.com/softwarity/livewire/go    # Go server
+```
+
+```toml
+# Rust server (Cargo.toml): fetched from git, under the release tag
+softwarity-livewire = { git = "https://github.com/softwarity/livewire", tag = "vX.Y.Z" }
 ```
 
 ## 2. Server — NestJS
@@ -242,6 +248,38 @@ livewire.Row{
 Registration is explicit: Go has no decorators to discover, and a list of what a
 server serves is worth reading anyway.
 
+## 3b. Server — Rust
+
+The crate is `softwarity-livewire`, the library `livewire`. Tokio, edition 2024.
+A source is a trait implementation; `read` is written `async fn`:
+
+```rust
+impl Source for Messages {
+    type Query = MessageQuery;
+
+    // The trust boundary. `raw` is `Null` when the client sent no query;
+    // `opening` is the upgrade request (§5.5) - who is asking is read there.
+    fn read_query(&self, raw: &Value, opening: &Opening) -> Result<MessageQuery, String> {
+        Ok(MessageQuery { offset: query::whole(raw, "offset", 0), limit: query::limit(raw, "limit", 50) })
+    }
+    fn key(&self, q: &MessageQuery) -> String { format!("{}|{}", q.offset, q.limit) }
+    // Called once per shared read; a `Signal` wakes every read following it.
+    fn wake(&self, _q: &MessageQuery) -> Wake { self.changes.wake() }
+    async fn read(&self, q: &MessageQuery) -> Result<Window, livewire::Error> {
+        Ok(Window::new(self.page(q).await?).total(self.count().await?))
+    }
+}
+```
+
+The server owns no socket. With axum (feature `axum`):
+`Router::new().route("/ws", livewire::axum::route(server))`. On any other
+transport, either `livewire::serve(&server, opening, incoming, outgoing)` — a
+`Stream<Item = String>` of the text frames read and a `TextSink` — or by hand:
+`let (connection, mut outbox) = server.open(opening)`, `connection.receive(&text)`
+per frame, write what `outbox.next()` gives, and drop the connection when the
+socket closes. `Options::default().authorize(|opening| …)` refuses with
+`Err(reason)`: the outbox then holds the error frame, then a close with 1008.
+
 ## 4. Client — Angular
 
 Zoneless, signal-based, Angular 19+. The CDK is a peer dependency. (19 and not 18: the data source writes signals when a frame lands, and 18 refuses a signal write from inside an `effect` — which is where a screen calls `reset` from.)
@@ -383,7 +421,7 @@ something stale.
 ## 5. No backend yet?
 
 The in-memory server speaks the same protocol with no socket under it, and runs
-the same conformance scenarios as the NestJS and Go servers.
+the same conformance scenarios as the NestJS, Go, Quarkus and Rust servers.
 
 ```ts
 const server = new MockServer();
@@ -612,6 +650,21 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | `WakerWithContext` | Optional, beside `Wake`: `WakeContext(ctx) <-chan struct{}`, called once per read (one per distinct key) instead of `Wake`; one channel per call, all of them sent on, each forgotten when its `ctx` ends |
 | `Row{ID, UpdatedAt, Data}` / `Window{Rows, Total *int, Pivot *int}` | |
 | `Text` / `Whole` / `LimitOf`, `CoalesceDefault`, `MaxLimit` | |
+
+### `softwarity-livewire` (Rust, `use livewire::…`)
+
+| | |
+|---|---|
+| `Registry::new()` / `with_coalesce(d)`, `.register(topic, source)` | |
+| `.handle(name, \|payload, opening\| async { Ok(Some(json)) })` | A command — level 2 |
+| `Server::new(registry, Options::default().authorize(…))` | `.open(opening)` → `(Connection, Outbox)`; `.notify(topic, Some(payload))` |
+| `serve(&server, opening, incoming, outgoing)` / `TextSink` | Any transport carrying text frames |
+| `livewire::axum::route(server)` | Feature `axum` |
+| `Source` | `read_query(&Value, &Opening)`, `key(&Q)`, `wake(&Q) -> Wake`, `async read(&Q) -> Result<Window, Error>` |
+| `Signal` (`notify`, `wake`), `Wake::never()` / `from_stream` | |
+| `Opening` | `header`, `cookie`, `query_param`, `extensions`, `headers`, `uri`; `From<http::request::Parts>` |
+| `Row::new(id, version).with(field, value)` / `Row::of(…, &T)`, `Window::new(rows).total(n).pivot(p)` | |
+| `query::{text, whole, limit, MAX_LIMIT}`, `COALESCE_DEFAULT`, `NOT_AUTHORISED` | |
 
 ### `@softwarity/livewire-mock`
 

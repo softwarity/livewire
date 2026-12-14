@@ -28,6 +28,7 @@ export class AppComponent {
     { path: '/nestjs', label: 'NestJS server', brand: 'nestjs' },
     { path: '/go', label: 'Go server', brand: 'go' },
     { path: '/quarkus', label: 'Quarkus server', brand: 'quarkus' },
+    { path: '/rust', label: 'Rust server', brand: 'rust' },
     { path: '/angular', label: 'Angular client', brand: 'angular' },
     { path: '/conformance', label: 'Conformance', icon: 'fact_check' },
   ];

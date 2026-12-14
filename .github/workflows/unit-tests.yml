@@ -22,6 +22,11 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      # And the Rust fixture: cargo, or it skips itself.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
       - run: npm ci
       - run: npm run build
       - run: npm run check
@@ -43,6 +48,27 @@ jobs:
           cache-dependency-path: go/go.sum
       - run: go vet ./...
       - run: go test -race ./...
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
+      # What crates.io would be sent, built on its own: a path outside the
+      # crate, or a file the package leaves out, fails here and not at release.
+      - run: cargo publish --locked --dry-run
 
   quarkus:
     name: Quarkus
