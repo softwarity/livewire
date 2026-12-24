@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 0.9.0
+
 ### Features
 
 - **A total that comes later** (SPEC §5.6). A client that subscribes with `deferTotal: true` gets the rows at once, and the total in a patch once counted. Nothing changes for a client that does not ask, or a source that cannot count apart.
