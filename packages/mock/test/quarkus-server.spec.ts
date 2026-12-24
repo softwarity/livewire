@@ -4,7 +4,7 @@ import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { Conversation, scenariosFor } from '../src/index';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams, SpawnSyncReturns } from 'node:child_process';
 import type { Wire } from '../src/conformance';
 
 /**
@@ -27,6 +27,21 @@ function which(command: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Builds the fixture; a failure carries what Maven said, or a CI run tells nobody why. */
+function packageFixture(): void {
+  try {
+    execFileSync(join(QUARKUS_DIR, 'mvnw'), ['-q', 'package', '-DskipTests'], {
+      cwd: QUARKUS_DIR,
+      stdio: 'pipe',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  } catch (error) {
+    const { status, signal, stdout, stderr } = error as SpawnSyncReturns<Buffer>;
+    const said = `${stdout ?? ''}${stderr ?? ''}`.trim().split('\n').slice(-60).join('\n');
+    throw new Error(`mvnw package failed (status ${status}, signal ${signal}):\n${said || String(error)}`);
   }
 }
 
@@ -60,7 +75,7 @@ function accepts(port: number): Promise<boolean> {
   let address: string;
 
   beforeAll(async () => {
-    execFileSync(join(QUARKUS_DIR, 'mvnw'), ['-q', 'package', '-DskipTests'], { cwd: QUARKUS_DIR, stdio: 'ignore' });
+    packageFixture();
     const port = await freePort();
     server = spawn('java', [`-Dquarkus.http.port=${port}`, '-jar', RUN_JAR], { cwd: QUARKUS_DIR });
     // Ready once the port accepts a connection: Quarkus's start-up event fires before the
