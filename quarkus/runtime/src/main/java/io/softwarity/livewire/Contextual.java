@@ -18,6 +18,11 @@ final class Contextual<Q> implements Source<Q> {
         this.source = source;
     }
 
+    /** What the application wrote, to ask it what else it can do. */
+    static Object unwrapped(Source<?> source) {
+        return source instanceof Contextual<?> contextual ? contextual.source : source;
+    }
+
     Q readQuery(JsonNode raw, RoutingContext opening) {
         return source.readQuery(raw, opening);
     }

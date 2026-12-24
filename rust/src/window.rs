@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -72,6 +73,37 @@ pub trait Source: Send + Sync + 'static {
     /// emptied, and the screens stay on what they had until a read succeeds.
     fn read(&self, query: &Self::Query) -> impl Future<Output = Result<Window, Error>> + Send;
 }
+
+/// A [`Source`] whose total can be counted apart from reading its rows — SPEC
+/// §5.6: a `count(*)` over a big table, slower than the page it is the length
+/// of. Published with [`Registry::register_counting`].
+///
+/// A client that subscribes with `deferTotal` is then sent the rows as soon as
+/// [`read_rows`](CountingSource::read_rows) answers, and the total when
+/// [`count`](CountingSource::count) does; [`read`](Source::read) is not called
+/// for it. A client that did not ask is answered by `read`, as before.
+pub trait CountingSource: Source {
+    /// [`read`](Source::read) without counting: the rows, and the pivot if
+    /// there is one. A total in it is ignored.
+    fn read_rows(&self, query: &Self::Query) -> impl Future<Output = Result<Window, Error>> + Send;
+
+    /// What two windows of one list share: [`key`](Source::key) without the
+    /// offset and the limit, nor whatever else leaves the total alone (a
+    /// sort). Everything that filters is in it, and so is who is asking when
+    /// `read_query` took that from the opening request.
+    fn count_key(&self, query: &Self::Query) -> String;
+
+    /// How long the whole list is, whatever window the query asks for.
+    ///
+    /// Dropped before it answers when nobody waits for it any more. An `Err`
+    /// publishes nothing, and the next change counts again.
+    fn count(&self, query: &Self::Query) -> impl Future<Output = Result<u64, Error>> + Send;
+}
+
+/// How long a total outlives its last watcher. A client that scrolls closes one
+/// window before it opens the next, and must not have the list counted again
+/// for it.
+const COUNT_LINGER: Duration = Duration::from_secs(30);
 
 /// What wakes one shared read: a stream whose every item is a reason to read
 /// again. Its end means nothing will wake that read any more; the window it
@@ -154,8 +186,9 @@ pub(crate) type Command = Arc<
 
 /// A source as the registry holds it, whatever its query type.
 trait Topic: Send + Sync {
-    /// Checks a query and answers its key, and how to start a read of it.
-    fn open(&self, raw: &Value, opening: &Opening) -> Result<Opened, String>;
+    /// Checks a query and answers its key, and how to start a read of it: with
+    /// its total apart, when that is asked for and the source can.
+    fn open(&self, raw: &Value, opening: &Opening, defer_total: bool) -> Result<Opened, String>;
 }
 
 /// Starts the one read of a key, publishing into the sender it is given.
@@ -164,22 +197,116 @@ type Pump =
 
 struct Opened {
     key: String,
-    pump: Pump,
+    reading: Reading,
 }
+
+enum Reading {
+    /// The window whole, its total with it.
+    Whole(Pump),
+    /// The rows, and the total of the list they are from.
+    Apart {
+        rows: RowsPump,
+        count_key: String,
+        count: CountPump,
+    },
+}
+
+/// Starts the one read of a key's rows, given the total to publish them with.
+type RowsPump = Box<
+    dyn FnOnce(
+            Arc<watch::Sender<Published>>,
+            watch::Receiver<Option<u64>>,
+            Duration,
+        ) -> BoxFuture<'static, ()>
+        + Send,
+>;
+
+/// Starts the one count of a list.
+type CountPump = Box<dyn FnOnce(Follower, Arc<Total>, Duration) -> BoxFuture<'static, ()> + Send>;
 
 struct Typed<S>(Arc<S>);
 
 impl<S: Source> Topic for Typed<S> {
-    fn open(&self, raw: &Value, opening: &Opening) -> Result<Opened, String> {
+    fn open(&self, raw: &Value, opening: &Opening, _defer_total: bool) -> Result<Opened, String> {
         let query = self.0.read_query(raw, opening)?;
         let key = self.0.key(&query);
         let source = Arc::clone(&self.0);
         Ok(Opened {
             key,
-            pump: Box::new(move |published, coalesce| {
+            reading: Reading::Whole(Box::new(move |published, coalesce| {
                 pump(source, query, published, coalesce).boxed()
-            }),
+            })),
         })
+    }
+}
+
+/// A source registered as one that can count apart.
+struct TypedCounting<S>(Arc<S>);
+
+impl<S: CountingSource> Topic for TypedCounting<S> {
+    fn open(&self, raw: &Value, opening: &Opening, defer_total: bool) -> Result<Opened, String> {
+        if !defer_total {
+            return Typed(Arc::clone(&self.0)).open(raw, opening, false);
+        }
+        let query = Arc::new(self.0.read_query(raw, opening)?);
+        let (source, counting) = (Arc::clone(&self.0), Arc::clone(&self.0));
+        let counted = Arc::clone(&query);
+        Ok(Opened {
+            key: self.0.key(&query),
+            reading: Reading::Apart {
+                count_key: self.0.count_key(&query),
+                rows: Box::new(move |published, total, coalesce| {
+                    pump_rows(source, query, published, total, coalesce).boxed()
+                }),
+                count: Box::new(move |follower, total, coalesce| {
+                    pump_count(counting, counted, follower, total, coalesce).boxed()
+                }),
+            },
+        })
+    }
+}
+
+/// The length of one list, shared by every window of it that had its total
+/// deferred.
+struct Total {
+    /// The total as last counted.
+    value: watch::Sender<Option<u64>>,
+    /// How many shared reads follow it. Moved under the registry's `totals`
+    /// lock; watched by the count, which lingers when there are none.
+    followers: watch::Sender<usize>,
+    /// Whether nothing changed since it was counted.
+    fresh: AtomicBool,
+}
+
+struct Counting {
+    total: Arc<Total>,
+    pump: AbortHandle,
+}
+
+/// Where a count is held, for it to ask whether it still matters. Weak: a
+/// count that lingers does not keep a dropped registry alive.
+struct Follower {
+    registry: Weak<Inner>,
+    key: String,
+}
+
+impl Follower {
+    /// Forgets the total if nobody follows it. Answers whether it did.
+    fn forget_if_alone(&self, total: &Arc<Total>) -> bool {
+        let Some(inner) = self.registry.upgrade() else {
+            return true;
+        };
+        let mut totals = lock(&inner.totals);
+        if *total.followers.borrow() > 0 {
+            return false;
+        }
+        if totals
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(&held.total, total))
+        {
+            totals.remove(&self.key);
+        }
+        true
     }
 }
 
@@ -188,13 +315,18 @@ struct Shared {
     published: Arc<watch::Sender<Published>>,
     watchers: usize,
     pump: AbortHandle,
+    /// The key of the total it follows, when that is counted apart.
+    count_key: Option<String>,
 }
 
 struct Inner {
     sources: RwLock<HashMap<String, Arc<dyn Topic>>>,
     commands: RwLock<HashMap<String, Command>>,
     windows: Mutex<HashMap<String, Shared>>,
+    /// Locked after `windows` when both are.
+    totals: Mutex<HashMap<String, Counting>>,
     coalesce: Duration,
+    linger: Duration,
 }
 
 /// The sources a server publishes, the commands it answers, and the reads they
@@ -236,12 +368,18 @@ impl Registry {
 
     /// An empty registry, gathering bursts for `coalesce` before a read.
     pub fn with_coalesce(coalesce: Duration) -> Self {
+        Registry::lingering(coalesce, COUNT_LINGER)
+    }
+
+    fn lingering(coalesce: Duration, linger: Duration) -> Self {
         Registry {
             inner: Arc::new(Inner {
                 sources: RwLock::default(),
                 commands: RwLock::default(),
                 windows: Mutex::default(),
+                totals: Mutex::default(),
                 coalesce,
+                linger,
             }),
         }
     }
@@ -250,6 +388,14 @@ impl Registry {
     /// it, for subscriptions opened from then on.
     pub fn register<S: Source>(&self, topic: impl Into<String>, source: S) {
         let typed: Arc<dyn Topic> = Arc::new(Typed(Arc::new(source)));
+        write(&self.inner.sources).insert(topic.into(), typed);
+    }
+
+    /// Publishes a source that can count apart from reading, for the clients
+    /// that ask for the rows before the total — SPEC §5.6. The others are
+    /// answered as if it had been given to [`register`](Registry::register).
+    pub fn register_counting<S: CountingSource>(&self, topic: impl Into<String>, source: S) {
+        let typed: Arc<dyn Topic> = Arc::new(TypedCounting(Arc::new(source)));
         write(&self.inner.sources).insert(topic.into(), typed);
     }
 
@@ -294,23 +440,44 @@ impl Registry {
         topic: &str,
         raw: &Value,
         opening: &Opening,
+        defer_total: bool,
     ) -> Result<Watching, Refused> {
         let found = read(&self.inner.sources).get(topic).cloned();
         let opened = found
             .ok_or(Refused::NoTopic)?
-            .open(raw, opening)
+            .open(raw, opening, defer_total)
             .map_err(Refused::Query)?;
         // The topic is part of the key: two sources may well both answer "".
-        let key = format!("{topic}\u{0}{}", opened.key);
+        // So is whether the total is apart: the two are not sent the same
+        // windows.
+        let separator = match opened.reading {
+            Reading::Whole(_) => '\u{0}',
+            Reading::Apart { .. } => '\u{1}',
+        };
+        let key = format!("{topic}{separator}{}", opened.key);
 
         let mut windows = lock(&self.inner.windows);
         let shared = windows.entry(key.clone()).or_insert_with(|| {
             let published = Arc::new(watch::Sender::new(None));
-            let pump = tokio::spawn((opened.pump)(Arc::clone(&published), self.inner.coalesce));
+            let coalesce = self.inner.coalesce;
+            let (pump, count_key) = match opened.reading {
+                Reading::Whole(pump) => (pump(Arc::clone(&published), coalesce), None),
+                Reading::Apart {
+                    rows,
+                    count_key,
+                    count,
+                } => {
+                    let count_key = format!("{topic}\u{0}{count_key}");
+                    let total = self.follow(&count_key, count);
+                    let pump = rows(Arc::clone(&published), total, coalesce);
+                    (pump, Some(count_key))
+                }
+            };
             Shared {
                 published,
                 watchers: 0,
-                pump: pump.abort_handle(),
+                pump: tokio::spawn(pump).abort_handle(),
+                count_key,
             }
         });
         shared.watchers += 1;
@@ -333,14 +500,59 @@ impl Registry {
             shared.watchers -= 1;
             if shared.watchers == 0 {
                 shared.pump.abort();
+                if let Some(count_key) = shared.count_key.take() {
+                    self.unfollow(&count_key);
+                }
                 windows.remove(key);
             }
+        }
+    }
+
+    /// Joins the total of one list, counting it if nobody did.
+    fn follow(&self, key: &str, count: CountPump) -> watch::Receiver<Option<u64>> {
+        let mut totals = lock(&self.inner.totals);
+        let counting = totals.entry(key.to_owned()).or_insert_with(|| {
+            let total = Arc::new(Total {
+                value: watch::Sender::new(None),
+                followers: watch::Sender::new(0),
+                fresh: AtomicBool::new(false),
+            });
+            let follower = Follower {
+                registry: Arc::downgrade(&self.inner),
+                key: key.to_owned(),
+            };
+            let pump = tokio::spawn(count(follower, Arc::clone(&total), self.inner.coalesce));
+            Counting {
+                total,
+                pump: pump.abort_handle(),
+            }
+        });
+        counting.total.followers.send_modify(|count| *count += 1);
+        counting.total.value.subscribe()
+    }
+
+    /// The last follower out cancels a count that has no answer yet, or whose
+    /// answer is out of date. A total that is right is left to linger.
+    fn unfollow(&self, key: &str) {
+        let mut totals = lock(&self.inner.totals);
+        let Some(counting) = totals.get(key) else {
+            return;
+        };
+        counting.total.followers.send_modify(|count| *count -= 1);
+        if *counting.total.followers.borrow() == 0 && !counting.total.fresh.load(Ordering::SeqCst) {
+            counting.pump.abort();
+            totals.remove(key);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn reads_running(&self) -> usize {
         lock(&self.inner.windows).len()
+    }
+
+    #[cfg(test)]
+    fn totals_held(&self) -> usize {
+        lock(&self.inner.totals).len()
     }
 }
 
@@ -364,16 +576,122 @@ async fn pump<S: Source>(
     read_into(&*source, &query, &published, &mut signature).await;
 
     while wake.next().await.is_some() {
-        // Gather the rest of the burst, then read once for all of it.
-        let gathered = tokio::time::sleep(coalesce);
-        tokio::pin!(gathered);
-        loop {
-            tokio::select! {
-                () = &mut gathered => break,
-                more = wake.next() => if more.is_none() { break },
+        gather(&mut wake, coalesce).await;
+        read_into(&*source, &query, &published, &mut signature).await;
+    }
+}
+
+/// Lets the rest of a burst arrive, so that all of it is one read.
+async fn gather(wake: &mut Wake, coalesce: Duration) {
+    let gathered = tokio::time::sleep(coalesce);
+    tokio::pin!(gathered);
+    loop {
+        tokio::select! {
+            () = &mut gathered => break,
+            more = wake.next() => if more.is_none() { break },
+        }
+    }
+}
+
+/// `pump` for the watchers that deferred the total: reads the rows alone, and
+/// publishes them with the total as last known — again when only it moved.
+async fn pump_rows<S: CountingSource>(
+    source: Arc<S>,
+    query: Arc<S::Query>,
+    published: Arc<watch::Sender<Published>>,
+    mut total: watch::Receiver<Option<u64>>,
+    coalesce: Duration,
+) {
+    let mut wake = source.wake(&query);
+    let mut awake = true;
+    let mut rows: Option<Window> = None;
+    let mut signature = None;
+    let mut stale = true;
+
+    loop {
+        if stale {
+            match source.read_rows(&query).await {
+                Ok(window) => rows = Some(window),
+                Err(error) => tracing::warn!(%error, "read failed, nothing published"),
+            }
+            stale = false;
+        }
+        let counted = *total.borrow_and_update();
+        if let Some(rows) = &rows {
+            let window = Window {
+                total: counted,
+                ..rows.clone()
+            };
+            publish(window, &published, &mut signature);
+        }
+        tokio::select! {
+            woken = wake.next(), if awake => match woken {
+                Some(()) => {
+                    gather(&mut wake, coalesce).await;
+                    stale = true;
+                }
+                None => awake = false,
+            },
+            moved = total.changed() => if moved.is_err() { return },
+        }
+    }
+}
+
+/// Counts once, then on every gathered burst for as long as somebody follows
+/// the total. Once nobody does it lingers, right without counting again, until
+/// a change or the time says otherwise.
+async fn pump_count<S: CountingSource>(
+    source: Arc<S>,
+    query: Arc<S::Query>,
+    follower: Follower,
+    total: Arc<Total>,
+    coalesce: Duration,
+) {
+    let mut wake = source.wake(&query);
+    let mut awake = true;
+    let mut followers = total.followers.subscribe();
+    let linger = follower
+        .registry
+        .upgrade()
+        .map_or(COUNT_LINGER, |inner| inner.linger);
+    let mut stale = true;
+
+    loop {
+        if stale {
+            match source.count(&query).await {
+                Ok(count) => {
+                    total.fresh.store(true, Ordering::SeqCst);
+                    total.value.send_if_modified(|value| {
+                        let moved = *value != Some(count);
+                        *value = Some(count);
+                        moved
+                    });
+                }
+                Err(error) => tracing::warn!(%error, "count failed, nothing published"),
+            }
+            stale = false;
+        }
+        let alone = *followers.borrow_and_update() == 0;
+        tokio::select! {
+            woken = wake.next(), if awake => match woken {
+                Some(()) => {
+                    total.fresh.store(false, Ordering::SeqCst);
+                    if follower.forget_if_alone(&total) {
+                        return;
+                    }
+                    gather(&mut wake, coalesce).await;
+                    stale = true;
+                }
+                None => awake = false,
+            },
+            // Joined or left: how long to stay is decided again.
+            _ = followers.changed() => {}
+            () = tokio::time::sleep(linger), if alone => {
+                if follower.forget_if_alone(&total) {
+                    return;
+                }
             }
         }
-        read_into(&*source, &query, &published, &mut signature).await;
     }
 }
 
@@ -385,16 +703,18 @@ async fn read_into<S: Source>(
     signature: &mut Option<String>,
 ) {
     match source.read(query).await {
-        Ok(window) => {
-            let next = signature_of(&window);
-            if signature.as_ref() != Some(&next) {
-                *signature = Some(next);
-                published.send_replace(Some(Arc::new(window)));
-            }
-        }
+        Ok(window) => publish(window, published, signature),
         // Saying nothing leaves the screens on what they had, which is the
         // truthful answer until the next read succeeds.
         Err(error) => tracing::warn!(%error, "read failed, nothing published"),
+    }
+}
+
+fn publish(window: Window, published: &watch::Sender<Published>, signature: &mut Option<String>) {
+    let next = signature_of(&window);
+    if signature.as_ref() != Some(&next) {
+        *signature = Some(next);
+        published.send_replace(Some(Arc::new(window)));
     }
 }
 
@@ -421,7 +741,7 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::protocol::Row;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::time::{sleep, timeout};
 
     /// A source whose reads are counted, so sharing and silence can be seen.
@@ -510,6 +830,7 @@ mod tests {
                 "rows",
                 &serde_json::json!({ "key": key }),
                 &Opening::default(),
+                false,
             )
             .expect("the topic is registered")
     }
@@ -583,6 +904,7 @@ mod tests {
                 "others",
                 &serde_json::json!({ "key": "a" }),
                 &Opening::default(),
+                false,
             )
             .unwrap();
         next_window(&mut rows).await;
@@ -603,6 +925,192 @@ mod tests {
 
         assert_eq!(window.rows[0].id, "a");
         assert_eq!(source.reads(), 1);
+    }
+
+    // ── A deferred total, SPEC §5.6. Mirrors go/counter_test.go.
+
+    /// A list whose counts are counted, and held until the test lets them go.
+    /// Its queries are `list:offset`.
+    #[derive(Clone)]
+    struct Slow {
+        changes: Signal,
+        reads: Arc<AtomicUsize>,
+        counts: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        total: Arc<AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    /// Tells a count that was dropped from one that answered.
+    struct Cancelled(Option<Arc<AtomicUsize>>);
+
+    impl Drop for Cancelled {
+        fn drop(&mut self) {
+            if let Some(cancelled) = &self.0 {
+                cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Source for Slow {
+        type Query = String;
+
+        fn read_query(&self, raw: &Value, _: &Opening) -> Result<String, String> {
+            Ok(crate::query::text(raw, "key").unwrap_or_default())
+        }
+        fn key(&self, query: &String) -> String {
+            query.clone()
+        }
+        fn wake(&self, _: &String) -> Wake {
+            self.changes.wake()
+        }
+        async fn read(&self, query: &String) -> Result<Window, Error> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.read_rows(query).await?.total(99))
+        }
+    }
+
+    impl CountingSource for Slow {
+        async fn read_rows(&self, _: &String) -> Result<Window, Error> {
+            Ok(Window::new(vec![Row::new("a", "v1")]))
+        }
+        fn count_key(&self, query: &String) -> String {
+            query.split(':').next().unwrap_or_default().to_owned()
+        }
+        async fn count(&self, _: &String) -> Result<u64, Error> {
+            self.counts.fetch_add(1, Ordering::SeqCst);
+            let mut dropped = Cancelled(Some(Arc::clone(&self.cancelled)));
+            self.gate.acquire().await?.forget();
+            dropped.0 = None;
+            Ok(self.total.load(Ordering::SeqCst) as u64)
+        }
+    }
+
+    fn slow(linger: Duration) -> (Registry, Slow) {
+        let registry = Registry::lingering(Duration::from_millis(5), linger);
+        let source = Slow {
+            changes: Signal::new(),
+            reads: Arc::default(),
+            counts: Arc::default(),
+            cancelled: Arc::default(),
+            total: Arc::new(AtomicUsize::new(40)),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        registry.register_counting("rows", source.clone());
+        (registry, source)
+    }
+
+    fn deferring(registry: &Registry, key: &str) -> Watching {
+        registry
+            .watch(
+                "rows",
+                &serde_json::json!({ "key": key }),
+                &Opening::default(),
+                true,
+            )
+            .expect("the topic is registered")
+    }
+
+    /// A window opened on that list, its total counted.
+    async fn counted(registry: &Registry, source: &Slow, key: &str) -> Watching {
+        let mut watching = deferring(registry, key);
+        assert_eq!(next_window(&mut watching).await.total, None);
+        source.gate.add_permits(1);
+        assert_eq!(next_window(&mut watching).await.total, Some(40));
+        watching
+    }
+
+    #[tokio::test]
+    async fn the_rows_do_not_wait_for_a_deferred_total() {
+        let (registry, source) = slow(COUNT_LINGER);
+        let mut watching = counted(&registry, &source, "a:0").await;
+        nothing_new(&mut watching).await;
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_watcher_that_did_not_ask_is_read_as_before() {
+        let (registry, source) = slow(COUNT_LINGER);
+        let _deferred = deferring(&registry, "a:0");
+        let mut plain = asking(&registry, "a:0");
+        assert_eq!(next_window(&mut plain).await.total, Some(99));
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_cannot_count_apart_is_read_as_before() {
+        let (registry, source) = registry_of();
+        let mut watching = deferring(&registry, "a");
+        next_window(&mut watching).await;
+        assert_eq!((source.reads(), registry.totals_held()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn scrolling_reuses_the_total_and_another_list_counts_its_own() {
+        let (registry, source) = slow(COUNT_LINGER);
+        drop(counted(&registry, &source, "a:0").await);
+
+        let mut scrolled = deferring(&registry, "a:50");
+        assert_eq!(next_window(&mut scrolled).await.total, Some(40));
+        assert_eq!(source.counts.load(Ordering::SeqCst), 1);
+
+        let mut filtered = deferring(&registry, "b:0");
+        assert_eq!(next_window(&mut filtered).await.total, None);
+        eventually("not counted", || source.counts.load(Ordering::SeqCst) == 2).await;
+    }
+
+    #[tokio::test]
+    async fn a_change_counts_again_and_keeps_the_total_meanwhile() {
+        let (registry, source) = slow(COUNT_LINGER);
+        let mut watching = counted(&registry, &source, "a:0").await;
+
+        source.total.store(41, Ordering::SeqCst);
+        source.changes.notify();
+        eventually("not counted", || source.counts.load(Ordering::SeqCst) == 2).await;
+        nothing_new(&mut watching).await;
+        source.gate.add_permits(1);
+        assert_eq!(next_window(&mut watching).await.total, Some(41));
+    }
+
+    #[tokio::test]
+    async fn leaving_cancels_the_pending_count() {
+        let (registry, source) = slow(COUNT_LINGER);
+        let mut watching = deferring(&registry, "a:0");
+        next_window(&mut watching).await;
+        eventually("not counted", || source.counts.load(Ordering::SeqCst) == 1).await;
+
+        drop(watching);
+        assert_eq!(registry.totals_held(), 0);
+        eventually("not cancelled", || {
+            source.cancelled.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        eventually("a wake was left", || source.changes.followers() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_total_nobody_watches_is_dropped_by_a_change() {
+        let (registry, source) = slow(COUNT_LINGER);
+        drop(counted(&registry, &source, "a:0").await);
+        assert_eq!(registry.totals_held(), 1);
+
+        source.changes.notify();
+        eventually("kept out of date", || registry.totals_held() == 0).await;
+        eventually("a wake was left", || source.changes.followers() == 0).await;
+        assert_eq!(source.counts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_total_nobody_watches_is_dropped_by_time_unless_taken_over() {
+        let (registry, source) = slow(Duration::from_millis(40));
+        drop(counted(&registry, &source, "a:0").await);
+        let mut scrolled = deferring(&registry, "a:50");
+        assert_eq!(next_window(&mut scrolled).await.total, Some(40));
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(registry.totals_held(), 1);
+
+        drop(scrolled);
+        eventually("never forgotten", || registry.totals_held() == 0).await;
     }
 
     // The leak this guards against: one entry per filter ever typed, held for
@@ -647,8 +1155,8 @@ mod tests {
         let registry = Registry::new();
         registry.register("picky", Picky);
 
-        let unknown = registry.watch("nothing", &Value::Null, &Opening::default());
-        let refused = registry.watch("picky", &Value::Null, &Opening::default());
+        let unknown = registry.watch("nothing", &Value::Null, &Opening::default(), false);
+        let refused = registry.watch("picky", &Value::Null, &Opening::default(), false);
 
         assert_eq!(unknown.err(), Some(Refused::NoTopic));
         assert_eq!(refused.err(), Some(Refused::Query("not like that".into())));
@@ -795,7 +1303,7 @@ mod tests {
         );
 
         let mut watching = registry
-            .watch("slow", &Value::Null, &Opening::default())
+            .watch("slow", &Value::Null, &Opening::default(), false)
             .unwrap();
         let mut last = next_window(&mut watching).await;
         if last.rows[0].updated_at == "v1" {
@@ -826,12 +1334,12 @@ mod tests {
         registry.register("once", Once);
 
         let mut first = registry
-            .watch("once", &Value::Null, &Opening::default())
+            .watch("once", &Value::Null, &Opening::default(), false)
             .unwrap();
         next_window(&mut first).await;
         sleep(Duration::from_millis(30)).await;
         let mut late = registry
-            .watch("once", &Value::Null, &Opening::default())
+            .watch("once", &Value::Null, &Opening::default(), false)
             .unwrap();
         assert_eq!(next_window(&mut late).await.rows[0].id, "a");
     }

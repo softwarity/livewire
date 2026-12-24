@@ -2,7 +2,7 @@
 
 Live query synchronisation: a client subscribes to a question, receives its
 answer, then every answer after it. This is the Rust server of the
-[Livewire protocol](../packages/protocol/SPEC.md). It passes the same nineteen
+[Livewire protocol](../packages/protocol/SPEC.md). It passes the same twenty-seven
 conformance scenarios as the in-memory, NestJS, Go and Quarkus servers, level 2
 included.
 
@@ -169,6 +169,29 @@ screens through the subscriptions watching it, not through its answer.
 
 A notification goes to every open socket; one whose outbox is full misses it,
 as a reader arriving late would.
+
+## A total that comes later
+
+When `count(*)` takes longer than reading a page, count apart:
+
+```rust
+impl CountingSource for Queues {
+    async fn read_rows(&self, q: &QueueQuery) -> Result<Window, Error> { … } // read, without counting
+    fn count_key(&self, q: &QueueQuery) -> String { … }                      // key, without offset nor limit
+    async fn count(&self, q: &QueueQuery) -> Result<u64, Error> { … }        // dropped when nobody waits any more
+}
+
+registry.register_counting("queues", Queues { db, changes }); // instead of register
+```
+
+A client that asks `deferTotal` then gets the rows at once and the total when it is
+counted (SPEC §5.6). One that does not ask is answered by `read`, as before.
+
+- One count per list: every window of it shares the total, whatever its offset.
+- Scrolling does not count again. The total is kept 30 seconds after its last
+  watcher left, and dropped if anything changes meanwhile.
+- A change sends the rows with the total as it was, then the new total.
+- The last watcher leaves: a pending count is dropped.
 
 ## What the registry does for you
 

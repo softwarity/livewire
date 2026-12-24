@@ -2,6 +2,18 @@
 
 ## NEXT RELEASE
 
+### Features
+
+- **A total that comes later** (SPEC §5.6). A client that subscribes with `deferTotal: true` gets the rows at once, and the total in a patch once counted. Nothing changes for a client that does not ask, or a source that cannot count apart.
+- **Servers**: a source opts in by counting apart from reading. Go `Counter`, Quarkus `Counting<Q>`, Rust `CountingSource` with `register_counting`, NestJS `rowsOfPage` and `countOfFilters` on a `PagedSource`, in-memory `countFor`. One count per list, kept while a client scrolls, redone after a change, cancelled when nobody waits (Quarkus lets a blocking count finish).
+- **Angular**: `new LiveWindowDataSource(onDrift, window, { deferTotal: true })`, and pass the third argument of `reset`'s callback on to `LiveTopic.window`. `totalPending()` is true while `length()` is only a floor.
+- **Conformance**: eight more server scenarios and two more client ones. A server's fixture exposes a fourth source, `counted`.
+
+### Fixes
+
+- **Go: a slow watcher gets the newest window.** One published while the previous was still unread was dropped, and stayed unsaid until the next change.
+- **Angular: a window opened on a live in-memory server keeps its snapshot.** The client asked before it listened, and that server answers at once. A real socket was not concerned.
+
 ---
 
 ## 0.8.0

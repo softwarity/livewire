@@ -300,23 +300,26 @@ impl ConnectionInner {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let query = data.get("query").unwrap_or(&Value::Null);
+        // Only `true` asks for the rows without waiting for the total (§5.6).
+        let defer_total = data.get("deferTotal") == Some(&Value::Bool(true));
 
-        let watching = match self
-            .server
-            .inner
-            .registry
-            .watch(topic, query, &self.opening)
-        {
-            Ok(watching) => watching,
-            Err(refused) => {
-                let reason = match refused {
-                    Refused::NoTopic => format!("No topic '{topic}'"),
-                    Refused::Query(reason) => reason,
-                };
-                self.post(text_of(UPDATE_EVENT, ErrorFrame::new(id, &reason)));
-                return;
-            }
-        };
+        let watching =
+            match self
+                .server
+                .inner
+                .registry
+                .watch(topic, query, &self.opening, defer_total)
+            {
+                Ok(watching) => watching,
+                Err(refused) => {
+                    let reason = match refused {
+                        Refused::NoTopic => format!("No topic '{topic}'"),
+                        Refused::Query(reason) => reason,
+                    };
+                    self.post(text_of(UPDATE_EVENT, ErrorFrame::new(id, &reason)));
+                    return;
+                }
+            };
 
         // Replaces whatever was open under this id: the same id twice is a
         // window that moved, and two live windows feeding one list would

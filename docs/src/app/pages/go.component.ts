@@ -70,6 +70,16 @@ import { CodeComponent } from '../code/code.component';
 
     <app-code lang="go" [code]="contextual" />
 
+    <h3>A total that comes later</h3>
+
+    <p>
+      When counting takes longer than reading a page, count apart: a client asking
+      <code>deferTotal</code> gets the rows at once and the total when it is counted. Scrolling does not
+      count again, a change does. A client that does not ask is answered as before.
+    </p>
+
+    <app-code lang="go" [code]="deferred" />
+
     <h3>What the registry does for you</h3>
 
     <ul>
@@ -117,6 +127,12 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class GoComponent {
+  protected readonly deferred = `func (s *MessagesSource) ReadRows(ctx context.Context, q any) (livewire.Window, error) { … } // Read, without counting
+func (s *MessagesSource) CountKey(q any) string { return q.(query).search }                  // Key, without offset nor limit
+func (s *MessagesSource) Count(ctx context.Context, q any) (int, error) { … }                // ctx ends when nobody waits any more
+
+var _ livewire.Counter = (*MessagesSource)(nil) // one method missing and nothing is deferred: have the compiler say so`;
+
   protected readonly install = `go get github.com/softwarity/livewire/go`;
 
   protected readonly server = `registry := livewire.NewRegistry(0) // 0 = default coalescing window

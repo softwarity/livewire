@@ -24,15 +24,15 @@ Extrait du socle temps réel de `fpl-svc` / `fpl-ui` (en production), générali
 | | Paquet | Tests |
 |---|---|---|
 | ✅ | `packages/protocol` — types + `SPEC.md` normative + le diff (`snapshotOf`, `patchOf`, `signatureOf`) | 15 |
-| ✅ | `packages/mock` — serveur en mémoire, 19 scénarios serveur **et 14 scénarios client** | 38 |
-| ✅ | `packages/nestjs` — `@softwarity/nestjs-livewire` | 54 |
-| ✅ | `packages/angular` — `@softwarity/livewire` | 47 |
-| ✅ | `go/` — `github.com/softwarity/livewire/go` | 32, sous `-race` |
-| ✅ | `quarkus/` — `io.softwarity:quarkus-livewire` (+ fixture `conformance/`) | 12 |
-| ✅ | `rust/` — crate `softwarity-livewire`, lib `livewire` (+ fixture `examples/conformance.rs`) | 61 |
+| ✅ | `packages/mock` — serveur en mémoire, 27 scénarios serveur **et 16 scénarios client** | 116, les quatre serveurs réels compris |
+| ✅ | `packages/nestjs` — `@softwarity/nestjs-livewire` | 73 |
+| ✅ | `packages/angular` — `@softwarity/livewire` | 60 |
+| ✅ | `go/` — `github.com/softwarity/livewire/go` | 48, sous `-race` |
+| ✅ | `quarkus/` — `io.softwarity:quarkus-livewire` (+ fixture `conformance/`) | 19 |
+| ✅ | `rust/` — crate `softwarity-livewire`, lib `livewire` (+ fixture `examples/conformance.rs`) | 69 |
 | ✅ | `docs/` — site GitHub Pages, 8 pages, **démo qui tourne** | — |
 
-Les 19 scénarios serveur passent contre **cinq** serveurs : en mémoire, NestJS
+Les 27 scénarios serveur passent contre **cinq** serveurs : en mémoire, NestJS
 (socket `ws` réel), Go (binaire compilé, socket réel), Quarkus (fast-jar de la
 fixture, socket réel), Rust (exemple compilé, servi par l'adaptateur axum, socket réel). Les 11 scénarios client
 passent contre le client Angular — ils nourrissent des trames et lisent ce que
@@ -99,6 +99,15 @@ Chacune a coûté une session de débogage ou une discussion déjà eue.
 - Une notification n'a ni id ni séquence ni diff. Le test : un lecteur arrivé en
   retard l'a manquée — si ça compte, ce n'était pas une notification mais une
   fenêtre.
+
+- **Total différé (SPEC §5.6)** : `deferTotal` sur `subscribe`, et une source qui
+  sait compter à part. Le compte est partagé **par liste** (`CountKey`, la clé sans
+  `offset` ni `limit`) et suit les changements **par lui-même** : c'est ce qui
+  permet de le garder 30 s après le dernier départ sans jamais le servir périmé
+  (un changement que personne ne regarde le jette). D'où `WakerWithContext`
+  exigé par `Counter` en Go : un canal `Wake` unique serait volé aux lectures.
+- Lire sans compter est une **méthode à part** (`ReadRows`), pas un drapeau caché
+  dans le contexte : l'oublier ne compile pas, au lieu de compter deux fois.
 
 **Serveur NestJS**
 

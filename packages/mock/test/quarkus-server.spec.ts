@@ -90,6 +90,9 @@ function accepts(port: number): Promise<boolean> {
       send: (frame) => socket.send(frame),
       onFrame: (listener) => socket.on('message', (data: Buffer) => listener(data.toString())),
       touch: async () => {
+        // Another connection than the socket: without this, on a busy machine,
+        // it overtakes the frame just sent.
+        await new Promise((resolve) => setTimeout(resolve, 20));
         await fetch(`${address.replace('ws://', 'http://').replace('/ws', '')}/touch`, { method: 'POST' });
         await new Promise((resolve) => setTimeout(resolve, 80));
       },

@@ -73,6 +73,15 @@ import { CodeComponent } from '../code/code.component';
       tested</code>, and the bytes differ per screen. Measure before raising it.
     </div>
 
+    <h3>A total that comes later</h3>
+
+    <p>
+      A big table is slow to count, and the rows wait for it. With <code>deferTotal</code> the rows show at
+      once; the length known is kept while the window moves, and a new question starts from none.
+    </p>
+
+    <app-code lang="ts" [code]="deferred" />
+
     <h3>A short list</h3>
 
     <p>
@@ -129,6 +138,14 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class AngularComponent {
+  protected readonly deferred = `readonly source = new LiveWindowDataSource<MessageRow>(() => this.topic.resync(), 100, { deferTotal: true });
+
+// The third argument is what to ask: pass it on.
+this.source.reset((offset, limit, options) => this.topic.window(query, offset, limit, options));
+
+// \`length()\` is a floor until the total arrives, and this says so.
+readonly counter = computed(() => (this.source.totalPending() ? '…' : \`\${this.source.length()} messages\`));`;
+
   protected readonly install = `npm install @softwarity/livewire`;
 
   protected readonly provide = `// app.config.ts

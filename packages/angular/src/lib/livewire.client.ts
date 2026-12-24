@@ -22,6 +22,15 @@ export interface LivewireConfig {
   connect?: () => LivewireSocket;
 }
 
+/** What a screen may ask of a subscription, beside its query. */
+export interface WatchOptions {
+  /**
+   * Send the rows without waiting for the total, and the total once counted -
+   * SPEC §5.6. A server that cannot answers as if this were absent.
+   */
+  deferTotal?: boolean;
+}
+
 /** The little of a `WebSocket` this client uses. */
 export interface LivewireSocket {
   send(frame: string): void;
@@ -90,13 +99,25 @@ export class LivewireClient {
    * applying them is `LiveList`'s job. Unsubscribing closes the subscription
    * server-side; the socket itself stays up for the other lists.
    */
-  watch<Row extends LiveRow>(id: string, topic: string, query: JsonValue | null): Observable<UpdateFrame<Row>> {
+  watch<Row extends LiveRow>(
+    id: string,
+    topic: string,
+    query: JsonValue | null,
+    options: WatchOptions = {},
+  ): Observable<UpdateFrame<Row>> {
     return new Observable<UpdateFrame<Row>>((subscriber) => {
       this.connect();
-      const asked = { id, topic, query: query ?? undefined };
+      const asked = {
+        id,
+        topic,
+        query: query ?? undefined,
+        // Absent rather than false: a client that does not ask sends the frame
+        // it always sent.
+        ...(options.deferTotal ? { deferTotal: true } : {}),
+      };
       this.open.set(id, asked);
-      this.send(SUBSCRIBE_EVENT, asked);
 
+      // Listening before asking: the in-memory server answers within `send`.
       const frames = this.incoming
         .pipe(
           filter((envelope): envelope is Envelope<UpdateFrame<Row>> => {
@@ -104,6 +125,7 @@ export class LivewireClient {
           }),
         )
         .subscribe((envelope) => subscriber.next(envelope.data));
+      this.send(SUBSCRIBE_EVENT, asked);
 
       return () => {
         frames.unsubscribe();

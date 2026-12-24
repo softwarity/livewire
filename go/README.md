@@ -109,6 +109,28 @@ func (s *MessagesSource) changed() { // every read, not one of them
 A source without `WakeContext` is woken through `Wake`, as before; a single
 channel is right only when every read of the source shares one key.
 
+## A total that comes later
+
+When `count(*)` takes longer than reading a page, count apart:
+
+```go
+// Beside Source (or SourceWithContext) and WakeContext, which a Counter needs too.
+func (s *MessagesSource) ReadRows(ctx context.Context, q any) (livewire.Window, error) { … } // Read, without counting
+func (s *MessagesSource) CountKey(q any) string { return q.(query).search }                  // Key, without offset nor limit
+func (s *MessagesSource) Count(ctx context.Context, q any) (int, error) { … }                // ctx ends when nobody waits any more
+
+var _ livewire.Counter = (*MessagesSource)(nil) // one method missing and nothing is deferred: have the compiler say so
+```
+
+A client that asks `deferTotal` then gets the rows at once and the total when it is
+counted (SPEC §5.6). One that does not ask is answered by `Read`, as before.
+
+- One count per list: every window of it shares the total, whatever its offset.
+- Scrolling does not count again. The total is kept 30 seconds after its last
+  watcher left, and dropped if anything changes meanwhile.
+- A change sends the rows with the total as it was, then the new total.
+- The last watcher leaves: the context of a pending count ends.
+
 ## What the registry does for you
 
 - **One read per question.** Ten clients asking the same thing share one query.

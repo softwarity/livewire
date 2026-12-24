@@ -63,7 +63,7 @@ import { CodeComponent } from '../code/code.component';
       <tbody>
         <tr>
           <td><code>subscribe</code></td>
-          <td><code>&#123; id, topic, query? &#125;</code></td>
+          <td><code>&#123; id, topic, query?, deferTotal? &#125;</code></td>
           <td>Opens a subscription — or <strong>replaces</strong> one already open under that id.</td>
         </tr>
         <tr>
@@ -214,6 +214,20 @@ import { CodeComponent } from '../code/code.component';
       asking is read there, <strong>never in the query</strong>, which the client writes and could fill
       with someone else; and it is part of the key, so two callers asking the same query never share a
       window.
+    </p>
+
+    <h4>A total that comes later</h4>
+
+    <p>
+      Counting a long list often costs more than reading a page of it. A client that subscribes with
+      <code>deferTotal: true</code> gets the rows first, and the total in a patch that changes nothing
+      else. It is a request: a server or a source that cannot count apart answers as if it were absent.
+    </p>
+
+    <p>
+      The total is shared by every window of the list, so scrolling does not count again. After a change
+      the rows go out with the total as it was, then the new total. A window closed before its total was
+      counted is sent nothing more.
     </p>
 
     <h3>What is <em>not</em> in the contract</h3>

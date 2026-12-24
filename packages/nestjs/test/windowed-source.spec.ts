@@ -35,6 +35,162 @@ class Counting extends WindowedSource<Query> {
   }
 }
 
+/** A list whose counts are answered by the test. Queries are `list:offset`. */
+class CountingApart extends WindowedSource<string> {
+  reads = 0;
+  readonly counts: Subject<number>[] = [];
+
+  constructor(private readonly feed: Observable<unknown>) {
+    super();
+  }
+
+  readQuery(raw: JsonValue | undefined): string {
+    return String(raw);
+  }
+
+  protected wake(): Observable<unknown> {
+    return this.feed;
+  }
+
+  protected keyOf(query: string): string {
+    return query;
+  }
+
+  protected read(query: string): Observable<LiveWindow> {
+    this.reads += 1;
+    return of({ rows: [{ id: query, updatedAt: 'v1' }], total: 99 });
+  }
+
+  protected override rowsOf(query: string): Observable<LiveWindow> {
+    return of({ rows: [{ id: query, updatedAt: 'v1' }] });
+  }
+
+  protected override countKeyOf(query: string): string {
+    return query.split(':')[0];
+  }
+
+  protected override countOf(): Observable<number> {
+    const answer = new Subject<number>();
+    this.counts.push(answer);
+    return answer;
+  }
+}
+
+describe('a deferred total', () => {
+  jest.useFakeTimers();
+
+  function sourceOf(): { source: CountingApart; feed: Subject<unknown> } {
+    const feed = new Subject<unknown>();
+    return { source: new CountingApart(onChanges(feed)), feed };
+  }
+
+  function totals(source: CountingApart, query: string, deferTotal = true) {
+    const seen: (number | undefined)[] = [];
+    const watching = source.watch(query, deferTotal).subscribe((window) => seen.push(window.total));
+    return { seen, leave: () => watching.unsubscribe() };
+  }
+
+  it('sends the rows, then the total', () => {
+    const { source } = sourceOf();
+    const { seen } = totals(source, 'a:0');
+    expect(seen).toEqual([undefined]);
+
+    source.counts[0].next(40);
+    expect(seen).toEqual([undefined, 40]);
+    expect(source.reads).toBe(0);
+  });
+
+  it('is nothing to a watcher that did not ask, even beside one that did', () => {
+    const { source } = sourceOf();
+    totals(source, 'a:0');
+
+    expect(totals(source, 'a:0', false).seen).toEqual([99]);
+  });
+
+  it('is nothing to a source that cannot count apart', () => {
+    const source = new Counting(of(null));
+    let seen = 0;
+    source.watch({ key: 'a' }, true).subscribe(() => (seen += 1));
+
+    expect([seen, source.reads]).toEqual([1, 1]);
+  });
+
+  it('is counted once per list: scrolling reuses it, another filter does not', () => {
+    const { source } = sourceOf();
+    const first = totals(source, 'a:0');
+    source.counts[0].next(40);
+    first.leave();
+
+    expect(totals(source, 'a:50').seen).toEqual([40]);
+    expect(source.counts).toHaveLength(1);
+    expect(totals(source, 'b:0').seen).toEqual([undefined]);
+    expect(source.counts).toHaveLength(2);
+  });
+
+  it('is counted again after a change, the old one standing meanwhile', () => {
+    const { source, feed } = sourceOf();
+    const { seen } = totals(source, 'a:0');
+    source.counts[0].next(40);
+
+    feed.next(null);
+    jest.advanceTimersByTime(300);
+    expect(source.counts).toHaveLength(2);
+    expect(seen).toEqual([undefined, 40]);
+    source.counts[1].next(41);
+    expect(seen).toEqual([undefined, 40, 41]);
+  });
+
+  it('lets a slow count finish under a busy feed, then counts once more', () => {
+    const { source, feed } = sourceOf();
+    const { seen } = totals(source, 'a:0');
+    for (let change = 0; change < 5; change += 1) {
+      feed.next(null);
+      jest.advanceTimersByTime(300);
+    }
+    expect(source.counts).toHaveLength(1);
+
+    source.counts[0].next(40);
+    expect(seen).toEqual([undefined, 40]);
+    expect(source.counts).toHaveLength(2);
+  });
+
+  it('is cancelled when the last watcher leaves before it is known', () => {
+    const { source } = sourceOf();
+    const { seen, leave } = totals(source, 'a:0');
+    expect(source.counts[0].observed).toBe(true);
+
+    leave();
+    expect(source.counts[0].observed).toBe(false);
+    expect(seen).toEqual([undefined]);
+  });
+
+  it('is dropped by a change nobody watches, and by time', () => {
+    const { source, feed } = sourceOf();
+    const first = totals(source, 'a:0');
+    source.counts[0].next(40);
+    first.leave();
+    feed.next(null);
+    jest.advanceTimersByTime(300);
+    expect(feed.observed).toBe(false);
+
+    const second = totals(source, 'a:0');
+    expect(second.seen).toEqual([undefined]);
+    source.counts[1].next(41);
+    second.leave();
+    jest.advanceTimersByTime(30_000);
+    expect(feed.observed).toBe(false);
+    expect(totals(source, 'a:0').seen).toEqual([undefined]);
+  });
+
+  it('leaves the rows alone when the count fails', () => {
+    const { source } = sourceOf();
+    const { seen } = totals(source, 'a:0');
+    source.counts[0].error(new Error('the database is gone'));
+
+    expect(seen).toEqual([undefined]);
+  });
+});
+
 describe('WindowedSource', () => {
   jest.useFakeTimers();
 

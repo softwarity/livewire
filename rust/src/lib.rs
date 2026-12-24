@@ -9,7 +9,8 @@
 //!
 //! - A [`Source`] is one live list: it validates a query, says which queries
 //!   share a read ([`Source::key`]), what wakes it ([`Source::wake`]) and reads
-//!   the whole window ([`Source::read`]).
+//!   the whole window ([`Source::read`]). One that is slow to count is a
+//!   [`CountingSource`] as well, and its rows need not wait for its total.
 //! - A [`Registry`] holds the sources by topic and the commands by name, and
 //!   runs one shared read per distinct key.
 //! - A [`Server`] turns sockets into subscriptions. It does not own a socket:
@@ -58,7 +59,7 @@ pub use protocol::{
     UNSUBSCRIBE_EVENT, UPDATE_EVENT, Window,
 };
 pub use server::{Connection, Options, Outbox, Outgoing, Server, TextSink, serve};
-pub use window::{COALESCE_DEFAULT, Registry, Signal, Source, Wake};
+pub use window::{COALESCE_DEFAULT, CountingSource, Registry, Signal, Source, Wake};
 
 /// What a read, a sink or a transport may fail with.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

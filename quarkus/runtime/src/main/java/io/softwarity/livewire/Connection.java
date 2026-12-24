@@ -104,7 +104,10 @@ final class Connection {
         close(id);
         Subscription subscription = new Subscription(id);
         subscriptions.put(id, subscription);
-        subscription.leave = server.registry().watch(topic, source, query,
+        // Only `true` asks for the rows without waiting for the total (SPEC §5.6).
+        JsonNode deferring = data.get("deferTotal");
+        boolean deferTotal = deferring != null && deferring.isBoolean() && deferring.booleanValue();
+        subscription.leave = server.registry().watch(topic, source, query, deferTotal,
                 window -> context.runOnContext(ignored -> publish(subscription, window)));
     }
 

@@ -30,8 +30,11 @@ export interface Consumer {
    */
   notified?(topic: string): JsonValue[];
 
-  /** Opens a subscription on a topic. */
-  open(topic: string, query?: JsonValue): void;
+  /**
+   * Opens a subscription on a topic; with `deferTotal`, the way a screen asks
+   * for the rows before the total - SPEC §5.6, level 2.
+   */
+  open(topic: string, query?: JsonValue, options?: { deferTotal?: boolean }): void;
 
   /** Closes the one that is open. */
   close(): void;
@@ -71,8 +74,8 @@ export interface ClientScenario {
   /**
    * Which level of the specification this belongs to.
    *
-   * Absent or 1: every client must pass it. 2: commands and notifications,
-   * which a client may not implement.
+   * Absent or 1: every client must pass it. 2: commands, notifications and the
+   * deferral of a total, which a client may not implement.
    */
   level?: 1 | 2;
   /** The clause of SPEC.md this defends. */
@@ -357,6 +360,53 @@ export const CLIENT_SCENARIOS: ClientScenario[] = [
       if (frames(consumer, 'subscribe').length <= before) {
         throw new Error('the subscription was not opened again on the new socket');
       }
+    },
+  },
+  {
+    name: 'asks to defer the total only when told to',
+    spec: '§5.6',
+    level: 2,
+    async run(consumer) {
+      consumer.open('rows');
+      await consumer.settle();
+      const plain = frames(consumer, 'subscribe').pop()?.data as object;
+      expect('deferTotal' in plain, false, 'deferTotal in an ordinary subscribe');
+      consumer.close();
+
+      consumer.open('rows', {}, { deferTotal: true });
+      await consumer.settle();
+      const deferring = frames(consumer, 'subscribe').pop()?.data as { deferTotal?: boolean };
+      expect(deferring.deferTotal, true, 'deferTotal');
+    },
+  },
+  {
+    name: 'shows the rows before a deferred total, and takes the total when it comes',
+    spec: '§5.6',
+    level: 2,
+    async run(consumer) {
+      consumer.open('rows', {}, { deferTotal: true });
+      await consumer.settle();
+      consumer.deliver({ id: 'ignored', type: 'snapshot', rows: rows(['a', 'v1'], ['b', 'v1']), sequence: 1 });
+      await consumer.settle();
+      expect(ids(consumer), ['a', 'b'], 'the rows');
+
+      consumer.deliver({
+        id: 'ignored',
+        type: 'patch',
+        upserted: [],
+        removed: [],
+        order: ['a', 'b'],
+        total: 42,
+        sequence: 2,
+      });
+      await consumer.settle();
+      expect(ids(consumer), ['a', 'b'], 'the rows');
+      expect(consumer.total(), 42, 'the total');
+
+      // A server that lost what it had counted answers a resync without it.
+      consumer.deliver({ id: 'ignored', type: 'snapshot', rows: rows(['a', 'v1'], ['b', 'v1']), sequence: 1 });
+      await consumer.settle();
+      expect(consumer.total(), 42, 'the total, which a frame without one leaves alone');
     },
   },
   {

@@ -71,6 +71,16 @@ import { CodeComponent } from '../code/code.component';
       else.
     </p>
 
+    <h3>A total that comes later</h3>
+
+    <p>
+      When counting takes longer than reading a page, count apart: a client asking
+      <code>deferTotal</code> gets the rows at once and the total when it is counted. Scrolling does not
+      count again, a change does. A client that does not ask is answered as before.
+    </p>
+
+    <app-code lang="rust" [code]="deferred" />
+
     <h3>What the registry does for you</h3>
 
     <ul>
@@ -120,6 +130,14 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class RustComponent {
+  protected readonly deferred = `impl CountingSource for Queues {
+    async fn read_rows(&self, q: &QueueQuery) -> Result<Window, Error> { … } // read, without counting
+    fn count_key(&self, q: &QueueQuery) -> String { … }                      // key, without offset nor limit
+    async fn count(&self, q: &QueueQuery) -> Result<u64, Error> { … }        // dropped when nobody waits any more
+}
+
+registry.register_counting("queues", Queues { db, changes }); // instead of register`;
+
   protected readonly install = `[dependencies]
 softwarity-livewire = { git = "https://github.com/softwarity/livewire", tag = "v0.8.0" }
 # with axum: features = ["axum"]`;

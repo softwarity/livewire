@@ -4,7 +4,15 @@ import { BehaviorSubject, Observable, Subscription } from 'rxjs';
 import { LiveList } from './live-list';
 import type { Signal } from '@angular/core';
 import type { CollectionViewer, ListRange } from '@angular/cdk/collections';
+import type { WatchOptions } from './livewire.client';
 import type { LiveRow, UpdateFrame } from '@softwarity/livewire-protocol';
+
+/** Asks for one window of the list a screen shows. */
+type OpenWindow<Row extends LiveRow> = (
+  offset: number,
+  limit: number,
+  options: WatchOptions,
+) => Observable<UpdateFrame<Row>>;
 
 /**
  * How many rows a window holds when the caller does not say.
@@ -86,6 +94,7 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
 
   private readonly held = signal(0);
   private readonly marked = signal<number | null>(null);
+  private readonly awaited = signal(false);
 
   /**
    * How long the list is, as the server last reported it.
@@ -107,7 +116,14 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
    */
   readonly pivot: Signal<number | null> = this.marked.asReadonly();
 
-  private list = new LiveList<Row>();
+  /**
+   * Whether `length` is only a floor, the real total being counted.
+   *
+   * Always false unless the data source was built with `deferTotal`.
+   */
+  readonly totalPending: Signal<boolean> = this.awaited.asReadonly();
+
+  private list: LiveList<Row>;
   private watching: Subscription | null = null;
 
   /** The rows a patch touched a moment ago - see `fresh`. */
@@ -116,7 +132,7 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
   /** Where the current subscription starts. Its length is always `window`. */
   private offset = 0;
 
-  private open: ((offset: number, limit: number) => Observable<UpdateFrame<Row>>) | null = null;
+  private open: OpenWindow<Row> | null = null;
   private range = { start: 0, end: 0 };
 
   constructor(
@@ -124,8 +140,18 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
     private readonly onDrift: () => void = () => undefined,
     /** Rows per window - see `DEFAULT_WINDOW` for how to choose one. */
     private readonly window: number = DEFAULT_WINDOW,
+    /**
+     * `deferTotal: true` shows the rows without waiting for the source to count
+     * the list - SPEC §5.6. `length` is then a floor until the total arrives,
+     * `totalPending` says so, and moving the window keeps the length known.
+     *
+     * For a topic that pages. `reset`'s callback is handed what to ask, as a
+     * third argument to pass on to `LiveTopic.window`.
+     */
+    private readonly options: WatchOptions = {},
   ) {
     super();
+    this.list = this.listFrom(0);
   }
 
   connect(viewer: CollectionViewer): Observable<(Row | undefined)[]> {
@@ -186,11 +212,12 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
    * A different question has a different answer, and a row kept from the
    * previous one would be an answer to neither.
    */
-  reset(open: (offset: number, limit: number) => Observable<UpdateFrame<Row>>): void {
+  reset(open: OpenWindow<Row>): void {
     this.open = open;
     this.range = { start: 0, end: BLOCK };
     this.offset = -1;
-    this.list = new LiveList<Row>();
+    // From no length at all: the previous one belongs to the previous question.
+    this.list = this.listFrom(0);
     this.recent.clear();
     this.published.next([]);
     // What is on the screen has just become the answer to a question nobody is
@@ -284,10 +311,11 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
     this.watching?.unsubscribe();
     // A fresh list per subscription: the server answers a new window with a
     // snapshot, and rows from the previous one are at different offsets. The
-    // marks go with them - they belonged to the window being left.
-    this.list = new LiveList<Row>();
+    // marks go with them - they belonged to the window being left. The length
+    // stays when the total is deferred: same question, same list.
+    this.list = this.listFrom(this.list.total());
     this.recent.clear();
-    this.watching = this.open(this.offset, this.window).subscribe({
+    this.watching = this.open(this.offset, this.window, this.options).subscribe({
       next: (update) => {
         if (!this.list.apply(update)) {
           this.onDrift();
@@ -300,6 +328,12 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
       },
       error: (error: unknown) => console.error('[livewire] window failed', error),
     });
+  }
+
+  private listFrom(length: number): LiveList<Row> {
+    return this.options.deferTotal
+      ? new LiveList<Row>({ deferTotal: true, offset: Math.max(0, this.offset), length })
+      : new LiveList<Row>();
   }
 
   private mark(ids: string[]): void {
@@ -339,6 +373,7 @@ export class LiveWindowDataSource<Row extends LiveRow> extends DataSource<Row | 
     // that from an `effect`, and the snapshot that follows sets them anyway.
     this.held.set(this.list.total());
     this.marked.set(this.list.pivot());
+    this.awaited.set(this.list.totalPending());
     this.repaint.markForCheck();
   }
 }

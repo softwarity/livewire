@@ -39,13 +39,14 @@ ignored. It **MUST NOT** close the socket.
 
 | `event` | `data` |
 |---|---|
-| `subscribe` | `{ id, topic, query? }` |
+| `subscribe` | `{ id, topic, query?, deferTotal? }` |
 | `unsubscribe` | `{ id }` |
 | `command` | `{ id, name, payload? }` |
 
 `id` **MUST** be a non-empty string, unique among what that socket has in
 flight. `topic` and `name` **MUST** be non-empty strings. `query` and `payload`
-are opaque to the transport and **MAY** be absent.
+are opaque to the transport and **MAY** be absent. `deferTotal` is `true` or
+absent; anything else **MUST** be read as absent (§5.6).
 
 A frame whose `id` is missing or empty **MUST** be ignored silently: there is no
 id to answer under.
@@ -174,7 +175,39 @@ by writing someone else there. And it **MUST** be part of the key (§5.4): two
 connections opened by different callers, asking the same query, never share a
 window.
 
-## 6. Commands and notifications
+### 5.6 A total that comes later
+
+Counting a long list often costs more than reading one page of it, and a window
+that carries both waits for the slower. A client **MAY** ask for the rows first
+with `deferTotal: true` on `subscribe`.
+
+Without it nothing in this section applies: a `total` the source has is in the
+snapshot.
+
+With it, a server **MAY** send frames without `total` while the total is being
+counted. A server that does not implement this, or whose source cannot count
+apart from reading, answers exactly as if it had not been asked. One that does:
+
+- **MUST** send the snapshot as soon as the rows are read, with `total` if it is
+  known by then and without it otherwise;
+- **MUST** send the total once counted. If nothing else moved, that is a `patch`
+  whose `upserted` and `removed` are empty and whose `order` is unchanged: the
+  total differs, so §5.3 lets it through;
+- **MUST**, once a total is known, put the last known one in every following
+  frame. After a change that total **MAY** be out of date for as long as the new
+  count takes; a frame carrying the new one follows if it differs;
+- **MUST NOT** count again for a subscription that only moves within the same
+  list (another `offset`, another `limit`) while nothing changed, as long as it
+  still holds the total. It **SHOULD** hold one for some seconds after its last
+  watcher left, since a client that scrolls closes one window before it opens
+  the next, and **MUST** drop it if a change arrives while nobody watches;
+- **MUST NOT** send a total under a subscription that was closed or replaced,
+  and **SHOULD** cancel a count nobody waits for any more.
+
+To a client that asked, a frame without `total` says **not counted yet**, not
+"the list is as long as these rows". It **SHOULD** keep the length it had, and
+at least what the rows it holds prove.
+
 
 Level 2. A server **MAY** implement neither, either, or both; a client **MUST**
 tolerate a server that implements neither. Everything in §1–§5 stands whether or
@@ -239,7 +272,9 @@ something happened that a reader should be told once.
 
 ## 8. Conformance
 
-Two suites, one specification.
+Two suites, one specification. What an implementation may leave out is level 2:
+commands and notifications (§6), and the deferral of a total (§5.6). That a
+server which leaves it out still answers a client asking for it is level 1.
 
 `packages/mock/src/conformance.ts` holds the scenarios every **server** must
 pass. They are driven over an abstract wire, so the same list runs against the

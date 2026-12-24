@@ -1,9 +1,11 @@
-import { Observable, ReplaySubject, merge, of, share, timer } from 'rxjs';
-import { auditTime, distinctUntilChanged, switchMap } from 'rxjs/operators';
+import { Logger } from '@nestjs/common';
+import { Observable, ReplaySubject, combineLatest, merge, of, share, timer } from 'rxjs';
+import { auditTime, distinctUntilChanged, map, switchMap } from 'rxjs/operators';
 import { signatureOf } from '@softwarity/livewire-protocol';
 import type { JsonObject, JsonValue, LiveWindow } from '@softwarity/livewire-protocol';
 import type { IncomingMessage } from 'http';
 import type { LiveSource } from './live-source';
+import { SharedTotal } from './shared-total';
 
 /**
  * How long a burst of changes gathers before a window is read again.
@@ -38,6 +40,12 @@ export abstract class WindowedSource<Q> implements LiveSource<Q> {
   /** One read per distinct question, however many screens are watching it. */
   private readonly windows = new Map<string, Observable<LiveWindow>>();
 
+  /** The same for the watchers that deferred the total: not the same windows. */
+  private readonly rowWindows = new Map<string, Observable<LiveWindow>>();
+
+  /** One count per list, whatever window of it is watched. */
+  private readonly totals = new Map<string, SharedTotal>();
+
   /**
    * Whatever the client sent, turned into a question this source will act on;
    * with the request that opened the socket, for a source that answers by who
@@ -59,15 +67,73 @@ export abstract class WindowedSource<Q> implements LiveSource<Q> {
   /** The window as it stands. Always whole, never a delta. */
   protected abstract read(query: Q): Observable<LiveWindow>;
 
-  watch(query: Q): Observable<LiveWindow> {
+  /**
+   * How long the whole list is, whatever window the query asks for.
+   *
+   * Write it, with `rowsOf` and `countKeyOf`, when counting costs more than
+   * reading a page: a client that subscribes with `deferTotal` then gets the
+   * rows without waiting for it - SPEC §5.6. All three or none: with one missing
+   * a deferral is answered by `read`, as if it had not been asked. Unsubscribed
+   * from when nobody waits for the answer any more.
+   */
+  protected countOf?(query: Q): Observable<number>;
+
+  /** `read` without counting. A `total` in it is ignored. */
+  protected rowsOf?(query: Q): Observable<LiveWindow>;
+
+  /**
+   * What two windows of one list share: `keyOf` without the offset and the
+   * limit, nor whatever else leaves the total alone (a sort).
+   */
+  protected countKeyOf?(query: Q): string;
+
+  /** Whether the total can come after the rows. */
+  protected countsApart(): boolean {
+    return !!this.countOf && !!this.rowsOf && !!this.countKeyOf;
+  }
+
+  watch(query: Q, deferTotal = false): Observable<LiveWindow> {
     const key = this.keyOf(query);
-    const existing = this.windows.get(key);
+    if (!deferTotal || !this.countsApart()) {
+      return this.shareIn(this.windows, key, () => this.wake().pipe(switchMap(() => this.read(query))));
+    }
+    return this.shareIn(this.rowWindows, key, () =>
+      // The total first: it answers at once, known or not, so the rows are what
+      // the first window waits for and nothing else is.
+      combineLatest([this.totalOf(query), this.wake().pipe(switchMap(() => this.rowsOf!(query)))]).pipe(
+        map(([total, window]) => ({ ...window, total })),
+      ),
+    );
+  }
+
+  private totalOf(query: Q): Observable<number | undefined> {
+    return new Observable<number | undefined>((subscriber) => {
+      const key = this.countKeyOf!(query);
+      let total = this.totals.get(key);
+      if (!total) {
+        total = new SharedTotal(
+          () => this.wake(),
+          () => this.countOf!(query),
+          () => this.totals.delete(key),
+          (error) => new Logger('livewire').warn(`a count failed: ${String(error)}`),
+        );
+        this.totals.set(key, total);
+      }
+      return total.follow((value) => subscriber.next(value));
+    });
+  }
+
+  private shareIn(
+    windows: Map<string, Observable<LiveWindow>>,
+    key: string,
+    read: () => Observable<LiveWindow>,
+  ): Observable<LiveWindow> {
+    const existing = windows.get(key);
     if (existing) {
       return existing;
     }
 
-    const shared = this.wake().pipe(
-      switchMap(() => this.read(query)),
+    const shared = read().pipe(
       // A tick on a quiet feed reads the same rows back, and so does a burst
       // that touched nothing this window holds. Comparing here rather than at
       // each client keeps a silent window silent all the way out.
@@ -107,12 +173,12 @@ export abstract class WindowedSource<Q> implements LiveSource<Q> {
         inner.unsubscribe();
         watchers -= 1;
         if (watchers === 0 && !done) {
-          this.windows.delete(key);
+          windows.delete(key);
         }
       };
     });
 
-    this.windows.set(key, tracked);
+    windows.set(key, tracked);
     return tracked;
   }
 }
@@ -163,6 +229,9 @@ export type Paged<Filters> = Filters & { offset: number; limit: number };
  *   }
  * }
  * ```
+ *
+ * When counting costs more than reading a page, write `rowsOfPage` and
+ * `countOfFilters` as well, and a client may ask for the rows first - SPEC §5.6.
  */
 export abstract class PagedSource<Filters> extends WindowedSource<Paged<Filters>> {
   /** The filters this source takes, read from what the client sent. */
@@ -173,6 +242,31 @@ export abstract class PagedSource<Filters> extends WindowedSource<Paged<Filters>
 
   /** One page of the answer. `total` says what it is a page of. */
   protected abstract readPage(filters: Filters, offset: number, limit: number): Observable<LiveWindow>;
+
+  /**
+   * `readPage` without counting, for a client that deferred the total. Written
+   * with `countOfFilters`, or not at all.
+   */
+  protected rowsOfPage?(filters: Filters, offset: number, limit: number): Observable<LiveWindow>;
+
+  /** How long the list these filters select is. */
+  protected countOfFilters?(filters: Filters): Observable<number>;
+
+  protected override countsApart(): boolean {
+    return !!this.rowsOfPage && !!this.countOfFilters;
+  }
+
+  protected override rowsOf(query: Paged<Filters>): Observable<LiveWindow> {
+    return this.rowsOfPage!(query, query.offset, query.limit);
+  }
+
+  protected override countOf(query: Paged<Filters>): Observable<number> {
+    return this.countOfFilters!(query);
+  }
+
+  protected override countKeyOf(query: Paged<Filters>): string {
+    return this.keyOfFilters(query);
+  }
 
   /** How many rows a page holds when the client does not say. */
   protected readonly pageSize: number = 50;

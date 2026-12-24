@@ -116,6 +116,16 @@ import { CodeComponent } from '../code/code.component';
 
     <app-code lang="ts" [code]="contextual" />
 
+    <h3>A total that comes later</h3>
+
+    <p>
+      When counting takes longer than reading a page, count apart: a client asking
+      <code>deferTotal</code> gets the rows at once and the total when it is counted. Scrolling does not
+      count again, a change does. A client that does not ask is answered as before.
+    </p>
+
+    <app-code lang="ts" [code]="deferred" />
+
     <h3>Commands and notifications</h3>
 
     <p>
@@ -165,6 +175,15 @@ readQuery(raw: JsonValue | undefined, opening: IncomingMessage): TaskQuery {
 
 protected keyOf(query: TaskQuery): string {
   return \`\${query.owner}|\${query.search}\`; // two callers never share
+}`;
+
+  protected readonly deferred = `// In a PagedSource, beside readPage.
+protected rowsOfPage(filters: MessageFilters, offset: number, limit: number) {
+  return this.messages.page(filters, offset, limit);   // readPage, without counting
+}
+
+protected countOfFilters(filters: MessageFilters): Observable<number> {
+  return this.messages.count(filters);                 // unsubscribed when nobody waits any more
 }`;
 
   protected readonly install = `npm install @softwarity/nestjs-livewire`;

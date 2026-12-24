@@ -79,6 +79,30 @@ protected keyOf(query: TaskQuery): string {
 Who is asking comes from the opening request, never from the query: the client
 writes the query, and could put someone else there.
 
+## A total that comes later
+
+When `count(*)` takes longer than reading a page, count apart:
+
+```ts
+// In a PagedSource. In a WindowedSource: rowsOf, countOf and countKeyOf.
+protected rowsOfPage(filters: MessageFilters, offset: number, limit: number) {
+  return this.messages.page(filters, offset, limit);   // readPage, without counting
+}
+
+protected countOfFilters(filters: MessageFilters): Observable<number> {
+  return this.messages.count(filters);                 // unsubscribed when nobody waits any more
+}
+```
+
+A client that asks `deferTotal` then gets the rows at once and the total when it is
+counted (SPEC §5.6). One that does not ask is answered by `readPage`, as before.
+
+- One count per list: every window of it shares the total, whatever its offset.
+- Scrolling does not count again. The total is kept 30 seconds after its last
+  watcher left, and dropped if anything changes meanwhile.
+- A change sends the rows with the total as it was, then the new total.
+- The last watcher leaves: a pending count is unsubscribed from.
+
 ## Commands and notifications
 
 Level 2, and optional: a screen that only reads lists needs neither.

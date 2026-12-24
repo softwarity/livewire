@@ -45,7 +45,7 @@ type Window struct {
 	Rows []Row
 
 	// Total is the length the window is a page of. Nil when the source does
-	// not page.
+	// not page. Ignored in what Counter.ReadRows answers.
 	Total *int
 
 	// Pivot is an index in the whole list the source points the client at.
@@ -84,7 +84,14 @@ type subscribeFrame struct {
 	ID    string          `json:"id"`
 	Topic string          `json:"topic"`
 	Query json.RawMessage `json:"query"`
+
+	// DeferTotal asks for the rows without waiting for the total - SPEC §5.6.
+	// Raw, so that a value that is not a boolean reads as absent rather than
+	// making the whole frame unreadable.
+	DeferTotal json.RawMessage `json:"deferTotal"`
 }
+
+func (f subscribeFrame) defersTotal() bool { return string(f.DeferTotal) == "true" }
 
 type unsubscribeFrame struct {
 	ID string `json:"id"`

@@ -3,7 +3,7 @@
 //! (`packages/mock/test/rust-server.spec.ts`) can drive this implementation
 //! over a real socket.
 //!
-//! A test fixture, not an example to copy: three sources, two commands, one
+//! A test fixture, not an example to copy: four sources, two commands, one
 //! way to make the data change, and nothing else.
 //!
 //! ```text
@@ -15,6 +15,7 @@
 //! - `rows`  a list whose newest row arrives at the top
 //! - `still` a window that never changes
 //! - `mine`  one row, who opened the socket (`?caller=` of its URL)
+//! - `counted` a paged list, counted apart from reading it, and slower
 //!
 //! Commands `touch` and `announce`, and `POST /touch`, which makes an arrival
 //! happen.
@@ -26,7 +27,10 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::post;
-use livewire::{Error, Opening, Options, Registry, Row, Server, Signal, Source, Wake, Window};
+use livewire::{
+    CountingSource, Error, Opening, Options, Registry, Row, Server, Signal, Source, Wake, Window,
+    query,
+};
 use serde_json::{Value, json};
 
 #[derive(Clone, Default)]
@@ -122,6 +126,64 @@ impl Source for Mine {
     }
 }
 
+/// `rows` over a longer list, paged, whose total takes its time — SPEC §5.6.
+struct Counted(Feed);
+
+impl Counted {
+    fn total(&self) -> u64 {
+        self.0.arrivals.load(Ordering::SeqCst) + 5
+    }
+}
+
+impl Source for Counted {
+    type Query = (String, u64, u64);
+
+    fn read_query(&self, raw: &Value, _opening: &Opening) -> Result<Self::Query, String> {
+        Ok((
+            query::text(raw, "list").unwrap_or_default(),
+            query::whole(raw, "offset", 0),
+            query::limit(raw, "limit", 50),
+        ))
+    }
+
+    fn key(&self, (list, offset, limit): &Self::Query) -> String {
+        format!("{list}|{offset}|{limit}")
+    }
+
+    fn wake(&self, _query: &Self::Query) -> Wake {
+        self.0.changes.wake()
+    }
+
+    async fn read(&self, query: &Self::Query) -> Result<Window, Error> {
+        Ok(self.read_rows(query).await?.total(self.total()))
+    }
+}
+
+impl CountingSource for Counted {
+    async fn read_rows(&self, (_, offset, limit): &Self::Query) -> Result<Window, Error> {
+        let arrivals = self.0.arrivals.load(Ordering::SeqCst);
+        let ids = (1..=arrivals)
+            .rev()
+            .map(|index| format!("new-{index}"))
+            .chain((1..=5).map(|index| format!("r{index}")));
+        Ok(Window::new(
+            ids.skip(*offset as usize)
+                .take(*limit as usize)
+                .map(|id| Row::new(id, "v1"))
+                .collect(),
+        ))
+    }
+
+    fn count_key(&self, (list, _, _): &Self::Query) -> String {
+        list.clone()
+    }
+
+    async fn count(&self, _query: &Self::Query) -> Result<u64, Error> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(self.total())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let address = std::env::args()
@@ -136,6 +198,7 @@ async fn main() {
     registry.register("rows", Rows(feed.clone()));
     registry.register("still", Still(feed.clone()));
     registry.register("mine", Mine(feed.clone()));
+    registry.register_counting("counted", Counted(feed.clone()));
     let server = Server::new(registry, Options::default());
 
     // What a level 2 server must expose for the suite — SPEC §6.

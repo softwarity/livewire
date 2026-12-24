@@ -181,7 +181,7 @@ func (c *connection) onSubscribe(ctx context.Context, data json.RawMessage) {
 	// list would interleave their frames into it.
 	c.close(frame.ID)
 
-	windows, leave := c.server.registry.Watch(frame.Topic, source, query)
+	windows, leave := c.server.registry.watch(frame.Topic, source, query, frame.defersTotal())
 	inner, cancel := context.WithCancel(ctx)
 
 	c.mutex.Lock()

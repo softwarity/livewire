@@ -124,7 +124,7 @@ describe('conformance: the Angular client', () => {
     });
 
     const client = TestBed.inject(LivewireClient);
-    const list = new LiveList<LiveRow>();
+    let list = new LiveList<LiveRow>();
     let topic: LiveTopic<LiveRow> | null = null;
     let watching: Subscription | null = null;
     let resyncs = 0;
@@ -136,9 +136,11 @@ describe('conformance: the Angular client', () => {
     client.notifications(ANNOUNCEMENTS).subscribe((payload) => seen.push(payload ?? null));
 
     return {
-      open(name: string, query?: JsonValue) {
+      open(name: string, query?: JsonValue, options?: { deferTotal?: boolean }) {
         topic = new LiveTopic<LiveRow>(client, name);
-        watching = topic.open(query ?? null).subscribe((update) => {
+        list = new LiveList<LiveRow>(options?.deferTotal ? { deferTotal: true } : null);
+        const frames = options ? topic.window(Object(query), 0, 100, options) : topic.open(query ?? null);
+        watching = frames.subscribe((update) => {
           // What a screen does with a frame, and the only thing it has to:
           // apply it, and ask again when it cannot.
           if (!list.apply(update)) {

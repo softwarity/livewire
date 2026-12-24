@@ -1,7 +1,8 @@
 import { Injectable, Module } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { WsAdapter } from '@nestjs/platform-ws';
-import { Observable, Subject, of } from 'rxjs';
+import { Observable, Subject, of, timer } from 'rxjs';
+import { map } from 'rxjs/operators';
 import { WebSocket } from 'ws';
 import { Conversation, scenariosFor } from '@softwarity/livewire-mock';
 import type { Wire } from '@softwarity/livewire-mock';
@@ -11,9 +12,9 @@ import { LiveTopic } from '../src/live-source';
 import { LivewireModule } from '../src/livewire.module';
 import { LiveCommand } from '../src/live-command';
 import { LivewireNotifier } from '../src/livewire.notifier';
-import { SingleWindowSource, WindowedSource, onChanges } from '../src/windowed-source';
+import { PagedSource, SingleWindowSource, WindowedSource, onChanges } from '../src/windowed-source';
 import type { IncomingMessage } from 'http';
-import type { JsonValue } from '@softwarity/livewire-protocol';
+import type { JsonObject, JsonValue } from '@softwarity/livewire-protocol';
 
 /**
  * The NestJS server, put through the scenarios every implementation must pass -
@@ -82,6 +83,43 @@ class StillSource extends SingleWindowSource {
   }
 }
 
+/** A longer list, paged, counted apart from reading it, and slower - SPEC §5.6. */
+@Injectable()
+@LiveTopic('counted')
+class CountedSource extends PagedSource<{ list: string }> {
+  constructor(private readonly feed: Feed) {
+    super();
+  }
+
+  protected readFilters(raw: JsonObject): { list: string } {
+    return { list: String(raw['list'] ?? '') };
+  }
+
+  protected keyOfFilters(filters: { list: string }): string {
+    return filters.list;
+  }
+
+  protected wake(): Observable<unknown> {
+    return onChanges(this.feed.changes, 0, 0);
+  }
+
+  protected readPage(filters: { list: string }, offset: number, limit: number): Observable<LiveWindow> {
+    return this.rowsOfPage(filters, offset, limit).pipe(map((window) => ({ ...window, total: 5 + this.feed.arrivals })));
+  }
+
+  protected override rowsOfPage(_filters: { list: string }, offset: number, limit: number): Observable<LiveWindow> {
+    const ids = [
+      ...Array.from({ length: this.feed.arrivals }, (_, index) => `new-${this.feed.arrivals - index}`),
+      ...['r1', 'r2', 'r3', 'r4', 'r5'],
+    ];
+    return of({ rows: ids.slice(offset, offset + limit).map((id) => ({ id, updatedAt: 'v1' })) });
+  }
+
+  protected override countOfFilters(): Observable<number> {
+    return timer(100).pipe(map(() => 5 + this.feed.arrivals));
+  }
+}
+
 /** Who opened the socket (`?caller=` of its URL), whatever the query claims - SPEC §5.5. */
 @Injectable()
 @LiveTopic('mine')
@@ -131,7 +169,7 @@ class FixtureCommands {
   }
 }
 
-@Module({ providers: [Feed, RowsSource, StillSource, MineSource, FixtureCommands], exports: [Feed] })
+@Module({ providers: [Feed, RowsSource, StillSource, MineSource, CountedSource, FixtureCommands], exports: [Feed] })
 class FixtureModule {}
 
 describe('conformance: the NestJS server', () => {
@@ -167,6 +205,9 @@ describe('conformance: the NestJS server', () => {
       send: (frame) => socket.send(frame),
       onFrame: (listener) => socket.on('message', (data: Buffer) => listener(data.toString())),
       touch: async () => {
+        // In this process, where the other servers are touched over HTTP: a
+        // frame just sent is still on its way, and this would overtake it.
+        await new Promise((resolve) => setTimeout(resolve, 20));
         feed.touch();
         // Long enough for a frame to make it back over a loopback socket.
         await new Promise((resolve) => setTimeout(resolve, 60));

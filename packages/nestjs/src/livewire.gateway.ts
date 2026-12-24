@@ -115,7 +115,7 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
     open.set(body.id, closing);
 
     const query = source.readQuery(body.query, this.openings.get(client) as IncomingMessage);
-    return this.updates(body.id, () => source.watch(query)).pipe(
+    return this.updates(body.id, () => source.watch(query, body.deferTotal === true)).pipe(
       takeUntil(closing),
       map((data) => ({ event: UPDATE_EVENT, data })),
     );

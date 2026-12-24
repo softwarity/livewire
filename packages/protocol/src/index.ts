@@ -65,6 +65,14 @@ export interface SubscribeFrame {
   topic: string;
   /** Whatever that source's `readQuery` makes of it. */
   query?: JsonValue;
+  /**
+   * Send the rows without waiting for the total, and the total when it is
+   * counted - SPEC §5.6.
+   *
+   * A request, not an order: a server or a source that cannot count apart from
+   * reading answers as if it were absent. Only `true` asks.
+   */
+  deferTotal?: boolean;
 }
 
 export interface UnsubscribeFrame {
@@ -125,6 +133,7 @@ export interface SnapshotFrame<Row extends LiveRow = LiveRow> {
   id: string;
   type: 'snapshot';
   rows: Row[];
+  /** Absent when the source does not page, or not counted yet (`deferTotal`). */
   total?: number;
   pivot?: number;
   /** Increments per subscription, from 1. A gap means the client missed one. */

@@ -105,6 +105,56 @@ func (c contextual) ReadQuery(json.RawMessage) (any, error) {
 	return nil, errors.New("a source with context reads its query with the request that opened the socket")
 }
 
+// Counter is what a Source (or a SourceWithContext) implements, beside its own
+// methods, when its total can be counted apart from reading its rows - SPEC
+// §5.6: a count(*) over a big table, slower than the page it is the length of.
+//
+// A client that subscribes with `deferTotal` is then sent the rows as soon as
+// ReadRows answers, and the total when Count does. Read is not called for it.
+// A client that did not ask is answered by Read, as before.
+//
+// A source that has Count but not every method here is no Counter, and its
+// totals are never deferred. Have the compiler say so:
+//
+//	var _ livewire.Counter = (*MessagesSource)(nil)
+type Counter interface {
+	// The count follows the changes on a channel of its own, beside the reads'.
+	WakerWithContext
+
+	// ReadRows is Read without counting: the rows, and the pivot if there is
+	// one. A Total in it is ignored.
+	ReadRows(ctx context.Context, query any) (Window, error)
+
+	// CountKey answers what two windows of one list share: Key without the
+	// offset and the limit, nor whatever else leaves the total alone (a sort).
+	// Everything that filters is in it, and so is who is asking when ReadQuery
+	// took that from the opening request.
+	CountKey(query any) string
+
+	// Count is how long the whole list is, whatever window the query asks for.
+	// Its context ends when nobody waits for the answer any more: hand it to
+	// the database. An error publishes nothing, and the next change counts
+	// again.
+	Count(ctx context.Context, query any) (int, error)
+}
+
+// countLinger is how long a total outlives its last watcher. A client that
+// scrolls closes one window before it opens the next, and must not have the
+// list counted again for it.
+const countLinger = 30 * time.Second
+
+// count is one total, shared by every window of one list that asked to have it
+// deferred. Guarded by the registry's mutex.
+type count struct {
+	// followers are told when the total moved: one channel per shared read.
+	followers map[chan struct{}]struct{}
+	total     *int
+	// fresh is whether nothing changed since the total was counted.
+	fresh  bool
+	linger *time.Timer
+	stop   context.CancelFunc
+}
+
 // window is one shared read: whoever asks the same question watches this.
 type window struct {
 	mutex     sync.Mutex
@@ -113,6 +163,8 @@ type window struct {
 	last      *Window
 	signature string
 	stop      context.CancelFunc
+	// uncount leaves the total this read shares. Nil when it reads its own.
+	uncount func()
 }
 
 // Registry holds the sources this server publishes, and the reads they share.
@@ -133,7 +185,9 @@ type Registry struct {
 	sources  map[string]Source
 	commands map[string]Command
 	windows  map[string]*window
+	counts   map[string]*count
 	coalesce time.Duration
+	linger   time.Duration
 }
 
 // NewRegistry builds an empty registry. `coalesce` is how long a burst gathers
@@ -146,7 +200,9 @@ func NewRegistry(coalesce time.Duration) *Registry {
 		sources:  map[string]Source{},
 		commands: map[string]Command{},
 		windows:  map[string]*window{},
+		counts:   map[string]*count{},
 		coalesce: coalesce,
+		linger:   countLinger,
 	}
 }
 
@@ -207,7 +263,22 @@ func (r *Registry) Topics() []string {
 // entry is dropped when the last of them leaves — otherwise the map is a leak
 // the size of every filter ever typed.
 func (r *Registry) Watch(topic string, source Source, query any) (<-chan Window, func()) {
-	key := topic + "\x00" + source.Key(query)
+	return r.watch(topic, source, query, false)
+}
+
+// watch is Watch, deferring the total when it is asked to and the source can.
+func (r *Registry) watch(topic string, source Source, query any, deferTotal bool) (<-chan Window, func()) {
+	var counter Counter
+	if deferTotal {
+		counter, _ = capabilities(source).(Counter)
+	}
+	// Two reads of one question when some watchers defer and others do not:
+	// they are not sent the same windows.
+	separator, countKey := "\x00", ""
+	if counter != nil {
+		separator, countKey = "\x01", topic+"\x00"+counter.CountKey(query)
+	}
+	key := topic + separator + source.Key(query)
 
 	r.mutex.Lock()
 	shared, running := r.windows[key]
@@ -215,7 +286,13 @@ func (r *Registry) Watch(topic string, source Source, query any) (<-chan Window,
 		ctx, stop := context.WithCancel(context.Background())
 		shared = &window{watchers: map[int]chan Window{}, stop: stop}
 		r.windows[key] = shared
-		go r.pump(ctx, shared, source, query)
+		if counter == nil {
+			go r.pump(ctx, shared, source, query)
+		} else {
+			total, moved, uncount := r.follow(countKey, counter, query)
+			shared.uncount = uncount
+			go r.pumpRows(ctx, shared, counter, query, total, moved)
+		}
 	}
 
 	shared.mutex.Lock()
@@ -250,9 +327,13 @@ func (r *Registry) leave(key string, shared *window, id int) {
 	empty := len(shared.watchers) == 0
 	shared.mutex.Unlock()
 
-	if empty {
+	// Once only: leaving twice must not drop a read somebody else opened since.
+	if empty && r.windows[key] == shared {
 		shared.stop()
 		delete(r.windows, key)
+		if shared.uncount != nil {
+			shared.uncount()
+		}
 	}
 }
 
@@ -283,14 +364,170 @@ func (r *Registry) pump(ctx context.Context, shared *window, source Source, quer
 // wakeOf answers the channel this read waits on: its own when the source
 // gives one per read, the source's single one otherwise.
 func wakeOf(ctx context.Context, source Source) <-chan struct{} {
-	var inner any = source
-	if wrapped, ok := source.(contextual); ok {
-		inner = wrapped.SourceWithContext
-	}
-	if waker, ok := inner.(WakerWithContext); ok {
+	if waker, ok := capabilities(source).(WakerWithContext); ok {
 		return waker.WakeContext(ctx)
 	}
 	return source.Wake()
+}
+
+// capabilities is what the application wrote, to ask it what else it can do.
+func capabilities(source Source) any {
+	if wrapped, ok := source.(contextual); ok {
+		return wrapped.SourceWithContext
+	}
+	return source
+}
+
+// pumpRows is pump for the watchers that deferred the total: it reads the rows
+// alone, and publishes them with the total as last known - again when only the
+// total moved.
+func (r *Registry) pumpRows(ctx context.Context, shared *window, counter Counter, query any, total *count, moved <-chan struct{}) {
+	wake := counter.WakeContext(ctx)
+	var rows *Window
+	read := func() {
+		// A failed read says nothing, as in readInto.
+		if next, err := counter.ReadRows(ctx, query); err == nil {
+			rows = &next
+		}
+	}
+	publish := func() {
+		if rows == nil || ctx.Err() != nil {
+			return
+		}
+		next := *rows
+		next.Total = r.totalOf(total)
+		shared.publish(next)
+	}
+	read()
+	publish()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-moved:
+			publish()
+		case _, open := <-wake:
+			if !open || !drain(ctx, wake, r.coalesce) {
+				return
+			}
+			read()
+			publish()
+		}
+	}
+}
+
+// follow joins the total of one list, counting it if nobody did. It answers
+// the total, a channel told when it moved, and how to leave it. Called with
+// the registry locked, and so is leaving.
+func (r *Registry) follow(key string, counter Counter, query any) (*count, <-chan struct{}, func()) {
+	shared, counting := r.counts[key]
+	if !counting {
+		ctx, stop := context.WithCancel(context.Background())
+		shared = &count{followers: map[chan struct{}]struct{}{}, stop: stop}
+		r.counts[key] = shared
+		go r.pumpCount(ctx, key, shared, counter, query)
+	}
+	if shared.linger != nil {
+		shared.linger.Stop()
+		shared.linger = nil
+	}
+	moved := make(chan struct{}, 1)
+	shared.followers[moved] = struct{}{}
+
+	return shared, moved, func() {
+		delete(shared.followers, moved)
+		if len(shared.followers) > 0 {
+			return
+		}
+		if !shared.fresh {
+			// Not counted yet, or out of date: nobody waits for the answer.
+			r.uncount(key, shared)
+			return
+		}
+		var timer *time.Timer
+		timer = time.AfterFunc(r.linger, func() {
+			r.mutex.Lock()
+			defer r.mutex.Unlock()
+			// A timer that fired while somebody was joining is not the current
+			// one any more.
+			if shared.linger == timer {
+				r.uncount(key, shared)
+			}
+		})
+		shared.linger = timer
+	}
+}
+
+// uncount forgets a total and stops counting it. Called with the registry
+// locked.
+func (r *Registry) uncount(key string, shared *count) {
+	shared.stop()
+	if shared.linger != nil {
+		shared.linger.Stop()
+		shared.linger = nil
+	}
+	if r.counts[key] == shared {
+		delete(r.counts, key)
+	}
+}
+
+func (r *Registry) totalOf(shared *count) *int {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return shared.total
+}
+
+// pumpCount counts once, then on every gathered burst for as long as somebody
+// follows the total. A change while nobody does drops it: what it lingered for
+// is being right without counting again.
+func (r *Registry) pumpCount(ctx context.Context, key string, shared *count, counter Counter, query any) {
+	wake := counter.WakeContext(ctx)
+	r.countInto(ctx, shared, counter, query)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, open := <-wake:
+			if !open {
+				return
+			}
+			r.mutex.Lock()
+			shared.fresh = false
+			followed := len(shared.followers) > 0
+			if !followed {
+				r.uncount(key, shared)
+			}
+			r.mutex.Unlock()
+			if !followed || !drain(ctx, wake, r.coalesce) {
+				return
+			}
+			r.countInto(ctx, shared, counter, query)
+		}
+	}
+}
+
+// countInto counts, and tells the followers if the total moved.
+func (r *Registry) countInto(ctx context.Context, shared *count, counter Counter, query any) {
+	next, err := counter.Count(ctx, query)
+	if err != nil {
+		return
+	}
+
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	shared.fresh = true
+	if shared.total != nil && *shared.total == next {
+		return
+	}
+	shared.total = &next
+	for moved := range shared.followers {
+		select {
+		case moved <- struct{}{}:
+		default: // already told: it reads the total when it gets to it
+		}
+	}
 }
 
 // drain swallows whatever else arrives during the coalescing window. It
@@ -322,28 +559,33 @@ func (r *Registry) readInto(ctx context.Context, shared *window, source Source, 
 		return
 	}
 
+	shared.publish(next)
+}
+
+// publish hands a window to every watcher, unless it did not move (SPEC §5.3).
+func (shared *window) publish(next Window) {
 	signature := signatureOf(next)
 
+	// Held while sending: leave closes a watcher's channel under it, and a send
+	// on a closed channel panics. A send here never blocks, so holding the lock
+	// costs nothing.
 	shared.mutex.Lock()
+	defer shared.mutex.Unlock()
 	if shared.last != nil && signature == shared.signature {
-		shared.mutex.Unlock()
 		return
 	}
 	shared.last = &next
 	shared.signature = signature
-	// Sent under the lock: leave closes a watcher's channel under it, and a
-	// send on a closed channel panics. A send here never blocks, so holding
-	// the lock costs nothing.
-	defer shared.mutex.Unlock()
 
 	for _, updates := range shared.watchers {
 		select {
-		case updates <- next:
+		case <-updates:
+			// Still unread: superseded by this one, which takes its place. The
+			// newest is the one to keep - nothing may follow it for hours.
 		default:
-			// Full: this watcher has an older window still unread, and the one
-			// it holds is about to be superseded. Dropping is right; blocking
-			// the pump on a slow reader is not.
 		}
+		// Never blocks: there is room now, and this is the only sender.
+		updates <- next
 	}
 }
 

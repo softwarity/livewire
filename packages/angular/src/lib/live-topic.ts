@@ -2,6 +2,7 @@ import { Observable } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import { LiveList } from './live-list';
 import { LivewireClient } from './livewire.client';
+import type { WatchOptions } from './livewire.client';
 import type { JsonValue, LiveRow, UpdateFrame } from '@softwarity/livewire-protocol';
 
 /**
@@ -32,13 +33,16 @@ export class LiveTopic<Row extends LiveRow> {
    * does not send an insertion for the client to place - it sends what rows
    * `[offset, offset+limit)` now hold, so three rows arriving at the top shift
    * no index. The window simply holds something else than it did.
+   *
+   * `options` is what `LiveWindowDataSource.reset` hands its callback: pass it
+   * on, and the data source decides whether the total is deferred.
    */
-  window(query: object, offset: number, limit: number): Observable<UpdateFrame<Row>> {
+  window(query: object, offset: number, limit: number, options?: WatchOptions): Observable<UpdateFrame<Row>> {
     // Unique per subscription. Reusing an id means a patch still in flight from
     // the window before lands on the new one, whose sequence starts over - it
     // reads as a gap, resyncs, and nothing publishes in the meantime.
     this.watching = `${this.topic}:${(this.opened += 1)}`;
-    return this.client.watch<Row>(this.watching, this.topic, { ...query, offset, limit } as JsonValue);
+    return this.client.watch<Row>(this.watching, this.topic, { ...query, offset, limit } as JsonValue, options);
   }
 
   /**

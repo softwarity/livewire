@@ -49,6 +49,28 @@ export type MockCommand = (payload: JsonValue | undefined) => JsonValue | void;
 export interface MockSource<Q = JsonValue> {
   readQuery?(raw: JsonValue | undefined, opening: JsonValue | undefined): Q;
   windowFor(query: Q): LiveWindow;
+  /**
+   * How long the whole list is, apart from reading a window of it - SPEC §5.6.
+   *
+   * With it, a client asking `deferTotal` gets the rows at once and this when it
+   * resolves; `windowFor`'s own `total` is then ignored. Answer a promise that
+   * takes its time to see a screen live through the wait. Without it a deferral
+   * is answered as if it had not been asked.
+   */
+  countFor?(query: Q): number | Promise<number>;
+  /**
+   * What two windows of one list share, for the total: the query without its
+   * `offset` and `limit`, which is what is used when this is absent.
+   */
+  countKey?(query: Q): string;
+}
+
+/** One total, shared by the windows of one list. */
+interface MockTotal {
+  topic: string;
+  value?: number;
+  /** Moves on when the count under way has stopped being the answer. */
+  round: number;
 }
 
 /** What a client sees: the socket's own end of the wire. */
@@ -101,6 +123,7 @@ export class MockServer {
   private readonly sources = new Map<string, MockSource<never>>();
   private readonly commands = new Map<string, MockCommand>();
   private readonly clients = new Set<Client>();
+  private readonly totals = new Map<string, MockTotal>();
 
   constructor(private readonly options: MockServerOptions = {}) {}
 
@@ -139,9 +162,87 @@ export class MockServer {
    * window came back the same, exactly as a real server does.
    */
   touched(topic?: string): void {
+    this.outdate(topic);
     for (const client of this.clients) {
       client.refresh(topic);
     }
+  }
+
+  /**
+   * The total of the list a deferred window belongs to: the last one known, or
+   * undefined while it is first being counted - SPEC §5.6.
+   */
+  totalOf(topic: string, source: MockSource<never>, query: unknown): number | undefined {
+    const key = countKeyOf(topic, source, query);
+    const held = this.totals.get(key);
+    if (held) {
+      return held.value;
+    }
+    const total: MockTotal = { topic, round: 0 };
+    this.totals.set(key, total);
+    this.count(key, total, source, query);
+    return total.value;
+  }
+
+  /** A change: the totals somebody watches are counted again, the others dropped. */
+  private outdate(topic?: string): void {
+    const watching = this.watchedTotals();
+    for (const [key, total] of [...this.totals]) {
+      if (topic && total.topic !== topic) {
+        continue;
+      }
+      const source = this.sources.get(total.topic);
+      const watched = watching.get(key);
+      if (source && watched) {
+        this.count(key, total, source, watched.query);
+      } else {
+        this.totals.delete(key);
+      }
+    }
+  }
+
+  /** A closed window may leave a count nobody waits for: its answer is dropped. */
+  released(): void {
+    const watched = this.watchedTotals();
+    for (const [key, total] of this.totals) {
+      if (total.value === undefined && !watched.has(key)) {
+        this.totals.delete(key);
+      }
+    }
+  }
+
+  private count(key: string, total: MockTotal, source: MockSource<never>, query: unknown): void {
+    const round = (total.round += 1);
+    const landed = (value: number): void => {
+      if (this.totals.get(key) !== total || total.round !== round) {
+        return;
+      }
+      total.value = value;
+    };
+    const counted = source.countFor!(query as never);
+    if (typeof counted === 'number') {
+      landed(counted);
+      return;
+    }
+    counted.then(
+      (value) => {
+        landed(value);
+        for (const client of this.clients) {
+          client.counted(key);
+        }
+      },
+      // A count that failed says nothing: the windows keep the total they had.
+      (error: unknown) => console.error(`[livewire] counting '${total.topic}' failed`, error),
+    );
+  }
+
+  /** The lists whose total an open window waits for or shows. */
+  private watchedTotals(): Map<string, { query: unknown }> {
+    const watched = new Map<string, { query: unknown }>();
+    for (const client of this.clients) {
+      client.deferring(watched);
+    }
+    return watched;
   }
 
   find(topic: string): MockSource<never> | undefined {
@@ -179,7 +280,15 @@ class Client {
 
   private readonly open = new Map<
     string,
-    { topic: string; query: unknown; sent: LiveRow[] | null; signature: string; sequence: number }
+    {
+      topic: string;
+      query: unknown;
+      /** The list whose total this window waits for, when it asked to - SPEC §5.6. */
+      counting: string | null;
+      sent: LiveRow[] | null;
+      signature: string;
+      sequence: number;
+    }
   >();
   private authorised = false;
 
@@ -227,6 +336,7 @@ class Client {
       this.subscribe(envelope.data as SubscribeFrame);
     } else if (envelope.event === UNSUBSCRIBE_EVENT) {
       this.open.delete((envelope.data as UnsubscribeFrame).id);
+      this.server.released();
     } else if (envelope.event === COMMAND_EVENT) {
       this.command(envelope.data as CommandFrame);
     }
@@ -247,8 +357,28 @@ class Client {
     // Nothing is shared between subscriptions here, so what the source takes
     // from the opening cannot reach another caller's window - SPEC §5.5.
     const query = source.readQuery ? source.readQuery(frame.query, this.opening) : frame.query;
-    this.open.set(frame.id, { topic: frame.topic, query, sent: null, signature: '', sequence: 0 });
+    const counting = frame.deferTotal === true && source.countFor ? countKeyOf(frame.topic, source, query) : null;
+    this.open.set(frame.id, { topic: frame.topic, query, counting, sent: null, signature: '', sequence: 0 });
+    this.server.released();
     this.publish(frame.id);
+  }
+
+  /** The lists whose total this connection's windows want, by key. */
+  deferring(into: Map<string, { query: unknown }>): void {
+    for (const { counting, query } of this.open.values()) {
+      if (counting !== null) {
+        into.set(counting, { query });
+      }
+    }
+  }
+
+  /** A total was counted: the windows of that list have it to send. */
+  counted(key: string): void {
+    for (const [id, subscription] of this.open) {
+      if (subscription.counting === key) {
+        this.publish(id);
+      }
+    }
   }
 
   /** Re-reads every subscription on a topic, and publishes what moved. */
@@ -266,7 +396,11 @@ class Client {
     if (!subscription || !source) {
       return;
     }
-    const window = source.windowFor(subscription.query as never);
+    const read = source.windowFor(subscription.query as never);
+    const window =
+      subscription.counting === null
+        ? read
+        : { ...read, total: this.server.totalOf(subscription.topic, source, subscription.query) };
 
     // An unchanged window publishes nothing - SPEC §5.3. Compared with the
     // contract's own signature rather than by hand: `total` and `pivot` are
@@ -335,8 +469,18 @@ class Client {
   private close(): void {
     this.open.clear();
     this.onGone?.();
+    this.server.released();
     this.socket.onclose?.(1000, '');
   }
+}
+
+/** Under which total a window's list is counted - see `MockSource.countKey`. */
+function countKeyOf(topic: string, source: MockSource<never>, query: unknown): string {
+  if (source.countKey) {
+    return `${topic}\0${source.countKey(query as never)}`;
+  }
+  const { offset: _offset, limit: _limit, ...list } = Object(query) as Record<string, unknown>;
+  return `${topic}\0${typeof query === 'object' ? JSON.stringify(list) : String(query)}`;
 }
 
 export { Conversation, SCENARIOS, scenariosFor } from './conformance.js';

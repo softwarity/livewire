@@ -49,9 +49,9 @@ export interface Scenario {
   /**
    * Which level of the specification this belongs to.
    *
-   * Absent or 1: every server must pass it. 2: commands and notifications,
-   * which a server may not implement at all - a harness skips them unless the
-   * server says it has them.
+   * Absent or 1: every server must pass it. 2: commands, notifications and the
+   * deferral of a total, which a server may not implement at all - a harness
+   * skips them unless the server says it has them.
    */
   level?: 1 | 2;
   /** The rule of SPEC.md this checks, for a failure that says what broke. */
@@ -63,14 +63,23 @@ export interface Scenario {
 /**
  * The scenarios a server claiming that level of the specification must pass.
  *
- * Level 2 - commands and notifications - is optional, so a server that does not
- * have it is not failing anything. Saying which level a fixture claims is how
+ * Level 2 - commands, notifications, a deferred total - is optional, so a server
+ * that does not have it is not failing anything. Saying which level a fixture claims is how
  * that stays honest: a suite that quietly skipped them would look the same as
  * one that passed.
  */
 export function scenariosFor(level: 1 | 2): Scenario[] {
   return SCENARIOS.filter((scenario) => (scenario.level ?? 1) <= level);
 }
+
+/**
+ * How long to wait for a frame that must come.
+ *
+ * Not `quiet`, which is paid in full by every scenario checking a silence and is
+ * kept short: this one only costs a failing scenario, and a loaded machine is
+ * slow without being wrong.
+ */
+const PATIENCE_MS = 3000;
 
 export class Conversation {
   private readonly received: UpdateFrame[] = [];
@@ -111,6 +120,11 @@ export class Conversation {
     this.wire.send(JSON.stringify({ event: SUBSCRIBE_EVENT, data: { id, topic, query } }));
   }
 
+  /** The same, asking for the rows without waiting for the total - SPEC §5.6. */
+  subscribeDeferring(id: string, topic: string, query?: unknown): void {
+    this.wire.send(JSON.stringify({ event: SUBSCRIBE_EVENT, data: { id, topic, query, deferTotal: true } }));
+  }
+
   unsubscribe(id: string): void {
     this.wire.send(JSON.stringify({ event: UNSUBSCRIBE_EVENT, data: { id } }));
   }
@@ -122,7 +136,7 @@ export class Conversation {
 
   /** The acknowledgement carrying that id, or a failure saying none came. */
   async ack(id: string): Promise<AckFrame> {
-    const deadline = Date.now() + (this.wire.quiet ?? 500);
+    const deadline = Date.now() + PATIENCE_MS;
     for (;;) {
       const found = this.acks.find((frame) => frame.id === id);
       if (found) {
@@ -183,7 +197,7 @@ export class Conversation {
       const timer = setTimeout(() => {
         this.waiting = null;
         reject(new Error(`expected ${what}, nothing arrived`));
-      }, this.wire.quiet ?? 500);
+      }, PATIENCE_MS);
       this.waiting = (frame) => {
         clearTimeout(timer);
         resolve(frame);
@@ -206,6 +220,15 @@ function expect(condition: boolean, message: string): void {
   }
 }
 
+/** Two rows of `counted`, from that offset, in a list no other scenario names. */
+function page(list: string, offset: number): { list: string; offset: number; limit: number } {
+  return { list, offset, limit: 2 };
+}
+
+function totalOf(frame: UpdateFrame): number | undefined {
+  return frame.type === 'error' ? undefined : frame.total;
+}
+
 /**
  * The scenarios every server implementation must pass.
  *
@@ -220,9 +243,15 @@ function expect(condition: boolean, message: string): void {
  * - `mine` — one row whose id is who opened the socket: the `caller` the
  *   upgrade request names, `anonymous` when it names none. Whatever the
  *   subscription's query says.
+ * - `counted` — `r1` to `r5` under the rows `touch()` adds at the top, paged by
+ *   the query's `offset` and `limit`. The query's `list` is part of what makes
+ *   two questions the same, for the rows and for the total, and filters nothing:
+ *   a scenario names one of its own, so no total is left from another.
  *
  * And, for the level 2 scenarios only:
  *
+ * - `counted` counts apart from reading its rows, and takes longer to than
+ *   reading them, though less than the wire's `quiet`: 100 ms over a socket.
  * - a command `touch`, which does what `touch()` does and succeeds.
  * - a command `announce`, which succeeds and sends one notification on the
  *   topic `announcements`.
@@ -380,8 +409,6 @@ export const SCENARIOS: Scenario[] = [
     },
   },
 
-  // ── Level 2, SPEC §6. A server may implement neither, either or both; the
-  // suite skips these where `commands` says the server does not claim them.
   {
     name: 'a source answers by who opened the socket, not by what the query claims',
     spec: '§5.5',
@@ -409,6 +436,135 @@ export const SCENARIOS: Scenario[] = [
       } finally {
         wire.closeOthers();
       }
+    },
+  },
+  {
+    name: 'a total nobody asked to defer is in the snapshot',
+    spec: '§5.6',
+    async run(wire) {
+      wire.subscribe('t', 'counted', page('plain', 0));
+      expect(totalOf(await wire.next('a snapshot')) !== undefined, 'the snapshot carried no total');
+      await wire.silence();
+    },
+  },
+  {
+    name: 'a source that cannot count apart answers a deferral as if nothing was asked',
+    spec: '§5.6',
+    async run(wire) {
+      wire.subscribeDeferring('t', 'rows');
+      const frame = await wire.next('a snapshot');
+      expect(frame.type === 'snapshot', `first frame was ${frame.type}`);
+      expect(totalOf(frame) !== undefined, 'the snapshot carried no total');
+      await wire.silence();
+    },
+  },
+
+  // ── Level 2: the deferral of a total (SPEC §5.6), commands and notifications
+  // (SPEC §6). A server may implement none of them.
+  {
+    name: 'a deferred total follows the rows, in a patch that changes nothing else',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t', 'counted', page('follows', 0));
+      const snapshot = await wire.next('a snapshot');
+      expect(snapshot.type === 'snapshot', `first frame was ${snapshot.type}`);
+      expect(totalOf(snapshot) === undefined, 'the snapshot waited for the total');
+
+      const patch = await wire.next('a patch carrying the total');
+      expect(patch.type === 'patch', `second frame was ${patch.type}`);
+      if (snapshot.type !== 'snapshot' || patch.type !== 'patch') {
+        return;
+      }
+      expect(patch.sequence === 2, `the sequence was ${patch.sequence}`);
+      expect(patch.total !== undefined && patch.total >= 5, `the total was ${patch.total}`);
+      expect(patch.upserted.length === 0 && patch.removed.length === 0, 'the patch touched rows');
+      const held = snapshot.rows.map((row) => row.id).join();
+      expect(patch.order.join() === held, `the order went from ${held} to ${patch.order.join()}`);
+      await wire.silence();
+    },
+  },
+  {
+    /** What scrolling does: one window closes, another opens on the same list. */
+    name: 'a window moving within a counted list is answered with the total at once',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t-1', 'counted', page('scrolls', 0));
+      await wire.next('a snapshot');
+      const total = totalOf(await wire.next('the total'));
+
+      wire.unsubscribe('t-1');
+      wire.subscribeDeferring('t-2', 'counted', page('scrolls', 2));
+      const moved = await wire.next('a second snapshot');
+      expect(moved.type === 'snapshot' && moved.id === 't-2', `frame was ${moved.type} for '${moved.id}'`);
+      expect(totalOf(moved) === total, `expected the total ${total} again, got ${totalOf(moved)}`);
+      await wire.silence();
+    },
+  },
+  {
+    name: 'another list is counted for itself',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t-1', 'counted', page('one', 0));
+      await wire.next('a snapshot');
+      await wire.next('the total');
+
+      wire.subscribeDeferring('t-2', 'counted', page('another', 0));
+      const other = await wire.next('a second snapshot');
+      expect(totalOf(other) === undefined, `a total from another list was sent: ${totalOf(other)}`);
+      expect(totalOf(await wire.next('its total')) !== undefined, 'the other list was never counted');
+    },
+  },
+  {
+    name: 'a change is followed by the new total',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t', 'counted', page('changes', 0));
+      await wire.next('a snapshot');
+      const before = totalOf(await wire.next('the total')) ?? 0;
+
+      await wire.touch();
+      // The row first, under the total as it was, then the new total - or both
+      // at once, for a server that had it in time.
+      let frame = await wire.next('a patch for the change');
+      expect(totalOf(frame) !== undefined, 'a total that was known went missing');
+      if (totalOf(frame) === before) {
+        frame = await wire.next('the new total');
+      }
+      expect(totalOf(frame) === before + 1, `expected the total ${before + 1}, got ${totalOf(frame)}`);
+      await wire.silence();
+    },
+  },
+  {
+    name: 'closing before the total is counted leaves nothing to send',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t', 'counted', page('closes', 0));
+      await wire.next('a snapshot');
+      wire.unsubscribe('t');
+      await wire.silence();
+    },
+  },
+  {
+    name: 'replacing before the total is counted sends only the new one',
+    spec: '§5.6',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t', 'counted', page('replaced', 0));
+      await wire.next('a snapshot');
+      wire.subscribeDeferring('t', 'counted', page('replacing', 2));
+
+      const snapshot = await wire.next('a second snapshot');
+      expect(snapshot.type === 'snapshot', `frame was ${snapshot.type}`);
+      expect('sequence' in snapshot && snapshot.sequence === 1, 'the sequence did not restart at 1');
+      const patch = await wire.next('its total');
+      expect(patch.type === 'patch' && patch.sequence === 2, 'the total was not the second frame');
+      expect(totalOf(patch) !== undefined, 'the second frame carried no total');
+      await wire.silence();
     },
   },
   {

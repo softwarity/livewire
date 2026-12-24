@@ -105,6 +105,29 @@ public class TasksSource implements SourceWithContext<TaskQuery> {
 Who is asking comes from the opening request, never from the query: the client
 writes the query, and could put someone else there. A `Source` is untouched.
 
+## A total that comes later
+
+When `count(*)` takes longer than reading a page, count apart:
+
+```java
+public class MessagesSource implements Source<MessageQuery>, Counting<MessageQuery> {
+    …
+    public Window readRows(MessageQuery q) { return Window.of(rows(q)); }   // read, without counting
+    public String countKey(MessageQuery q) { return q.search(); }           // key, without offset nor limit
+    public int count(MessageQuery q) { return total(q); }
+}
+```
+
+A client that asks `deferTotal` then gets the rows at once and the total when it is
+counted (SPEC §5.6). One that does not ask is answered by `read`, as before.
+
+- One count per list: every window of it shares the total, whatever its offset.
+- Scrolling does not count again. The total is kept 30 seconds after its last
+  watcher left, and dropped if anything changes meanwhile.
+- A change sends the rows with the total as it was, then the new total.
+- A blocking count cannot be cancelled: one under way when its last watcher
+  leaves runs to its end, and serves the window a scroll opens next.
+
 ## What the registry does for you
 
 - **One read per question.** Ten clients asking the same thing share one query.

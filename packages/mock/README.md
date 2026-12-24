@@ -12,6 +12,9 @@ socket.onmessage = (frame) => …;
 server.touched();                  // what a write announces on a real server
 ```
 
+A source with `countFor(query)`, a number or a promise of one, sends its rows
+before its total to a client that asks `deferTotal` (SPEC §5.6).
+
 Three uses, and the third is the one that pays:
 
 1. **A demo that works offline**, instantly, and lets a page provoke what a real
@@ -38,8 +41,10 @@ for (const scenario of SCENARIOS) {
 }
 ```
 
-A conforming server exposes two sources for it: `rows` — a list whose newest row
-arrives at the top — and `still`, a window that never changes whatever happens.
+A conforming server exposes four sources for it: `rows` — a list whose newest row
+arrives at the top —, `still`, a window that never changes whatever happens,
+`mine`, one row naming who opened the socket, and `counted`, a paged list whose
+total is counted apart. `SCENARIOS`'s own comment says exactly what each holds.
 
 Two implementations of one protocol diverge within months, not through
 carelessness but through the cases nobody wrote down. This is that list, and all

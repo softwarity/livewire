@@ -1,11 +1,13 @@
 package io.softwarity.livewire;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -132,6 +134,170 @@ class RegistryTest {
         source.changes.onNext("tick");
         Thread.sleep(50);
         assertEquals(1, source.reads.get(), "a window nobody watches was read");
+    }
+
+    /** A list whose counts are counted, and held until {@code gate} opens. */
+    static class Slow implements Source<String>, Counting<String> {
+
+        final AtomicInteger reads = new AtomicInteger();
+        final AtomicInteger counts = new AtomicInteger();
+        final AtomicInteger total = new AtomicInteger(40);
+        final BroadcastProcessor<Object> changes = BroadcastProcessor.create();
+        volatile CountDownLatch gate = new CountDownLatch(0);
+
+        @Override
+        public String readQuery(JsonNode raw) {
+            return "";
+        }
+
+        @Override
+        public String key(String query) {
+            return query;
+        }
+
+        /** {@code list:offset}: the offset is not part of what is counted. */
+        @Override
+        public String countKey(String query) {
+            return query.substring(0, query.indexOf(':'));
+        }
+
+        @Override
+        public Multi<?> wake() {
+            return changes;
+        }
+
+        @Override
+        public Window read(String query) {
+            reads.incrementAndGet();
+            return Window.page(List.of(Row.of(query, "v1")), total.get());
+        }
+
+        @Override
+        public Window readRows(String query) {
+            return Window.of(List.of(Row.of(query, "v1")));
+        }
+
+        @Override
+        public int count(String query) {
+            counts.incrementAndGet();
+            try {
+                gate.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return total.get();
+        }
+    }
+
+    private static List<Integer> totals(List<Window> windows) {
+        return windows.stream().map(Window::total).toList();
+    }
+
+    private static Integer lastTotal(List<Window> windows) {
+        return windows.isEmpty() ? null : windows.get(windows.size() - 1).total();
+    }
+
+    @Test
+    void theRowsDoNotWaitForADeferredTotal() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1));
+        Slow source = new Slow();
+        source.gate = new CountDownLatch(1);
+        List<Window> seen = new CopyOnWriteArrayList<>();
+        registry.watch("t", source, "a:0", true, seen::add);
+        eventually(() -> assertEquals(1, seen.size()));
+        assertNull(seen.get(0).total());
+        source.gate.countDown();
+        eventually(() -> assertEquals(2, seen.size()));
+        assertEquals(40, seen.get(1).total());
+        assertEquals(seen.get(0).rows(), seen.get(1).rows());
+        assertEquals(0, source.reads.get(), "the read that counts was used");
+    }
+
+    @Test
+    void aWatcherThatDidNotAskIsReadAsBefore() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1));
+        Slow source = new Slow();
+        List<Window> seen = new CopyOnWriteArrayList<>();
+        registry.watch("t", source, "a:0", false, seen::add);
+        eventually(() -> assertEquals(List.of(40), totals(seen)));
+        assertEquals(0, source.counts.get());
+        assertEquals(0, registry.counts());
+    }
+
+    @Test
+    void aSourceThatCannotCountApartIsReadAsBefore() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1));
+        Counted source = new Counted();
+        List<Window> seen = new CopyOnWriteArrayList<>();
+        registry.watch("t", source, "q", true, seen::add);
+        eventually(() -> assertEquals(1, seen.size()));
+        assertEquals(1, source.reads.get());
+        assertEquals(0, registry.counts());
+    }
+
+    @Test
+    void scrollingReusesTheTotalAndAnotherListCountsItsOwn() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1));
+        Slow source = new Slow();
+        List<Window> first = new CopyOnWriteArrayList<>();
+        Runnable leave = registry.watch("t", source, "a:0", true, first::add);
+        eventually(() -> assertEquals(40, lastTotal(first)));
+        leave.run();
+        List<Window> scrolled = new CopyOnWriteArrayList<>();
+        registry.watch("t", source, "a:50", true, scrolled::add);
+        eventually(() -> assertEquals(List.of(40), totals(scrolled)));
+        assertEquals(1, source.counts.get());
+        registry.watch("t", source, "b:0", true, window -> {
+        });
+        eventually(() -> assertEquals(2, source.counts.get()));
+    }
+
+    @Test
+    void aChangeCountsAgain() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1));
+        Slow source = new Slow();
+        List<Window> seen = new CopyOnWriteArrayList<>();
+        registry.watch("t", source, "a:0", true, seen::add);
+        eventually(() -> assertEquals(40, lastTotal(seen)));
+        source.total.set(41);
+        source.changes.onNext("tick");
+        eventually(() -> assertEquals(41, lastTotal(seen)));
+        assertEquals(2, source.counts.get());
+    }
+
+    @Test
+    void aChangeNobodyWatchesDropsTheTotalAndSoDoesTime() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1), Duration.ofMillis(150));
+        Slow source = new Slow();
+        for (boolean change : new boolean[] { true, false }) {
+            List<Window> seen = new CopyOnWriteArrayList<>();
+            Runnable leave = registry.watch("t", source, "a:0", true, seen::add);
+            eventually(() -> assertEquals(40, lastTotal(seen)));
+            leave.run();
+            assertEquals(1, registry.counts(), "the total did not outlive its watcher");
+            if (change) {
+                source.changes.onNext("tick");
+                assertEquals(0, registry.counts());
+            }
+            eventually(() -> assertEquals(0, registry.counts()));
+        }
+        assertEquals(2, source.counts.get());
+    }
+
+    @Test
+    void aClosedWindowIsNotSentTheTotalItWaitedFor() throws Exception {
+        Registry registry = new Registry(vertx, Duration.ofMillis(1), Duration.ofMillis(100));
+        Slow source = new Slow();
+        source.gate = new CountDownLatch(1);
+        List<Window> seen = new CopyOnWriteArrayList<>();
+        Runnable leave = registry.watch("t", source, "a:0", true, seen::add);
+        eventually(() -> assertEquals(1, seen.size()));
+        leave.run();
+        source.gate.countDown();
+        eventually(() -> assertEquals(0, registry.counts()));
+        assertEquals(1, seen.size());
+        assertEquals(1, source.counts.get());
+        assertEquals(0, registry.size());
     }
 
     @Test

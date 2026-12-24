@@ -168,6 +168,27 @@ moves with the clock and not with a write — a range bounded by "now", a row th
 becomes late. Polling otherwise is a query per tick per open screen, spent on
 nothing.
 
+### 2.6 A list that is slow to count
+
+`count(*)` over a big table takes longer than its page, and the rows wait for it.
+Count apart, and a client asking `deferTotal` (4.2b) gets the rows first:
+
+```ts
+// In a PagedSource, beside readPage. Both or neither.
+protected rowsOfPage(filters: MessageFilters, offset: number, limit: number) {
+  return this.messages.page(filters, offset, limit);   // readPage, without counting
+}
+
+protected countOfFilters(filters: MessageFilters): Observable<number> {
+  return this.messages.count(filters);                 // unsubscribed when nobody waits any more
+}
+```
+
+In a `WindowedSource`: `rowsOf(query)`, `countOf(query)` and `countKeyOf(query)`,
+the key without the offset and the limit. Everything that filters is in that key.
+The total is shared by every window of the list, kept through a scroll, counted
+again after a change. A client that does not ask is still answered by `readPage`.
+
 ## 3. Server — Go
 
 ```go
@@ -235,6 +256,19 @@ func (s *MessagesSource) Read(ctx context.Context, q any) (livewire.Window, erro
 }
 ```
 
+Slow to count? Implement `livewire.Counter` as well: `WakeContext` above, plus
+
+```go
+func (s *MessagesSource) ReadRows(ctx context.Context, q any) (livewire.Window, error) { … } // Read, without counting
+func (s *MessagesSource) CountKey(q any) string { return q.(query).search }                  // Key, without offset nor limit
+func (s *MessagesSource) Count(ctx context.Context, q any) (int, error) { … }                // ctx ends when nobody waits any more
+
+var _ livewire.Counter = (*MessagesSource)(nil) // one method missing and nothing is deferred: have the compiler say so
+```
+
+A client asking `deferTotal` gets what `ReadRows` answers at once, and what
+`Count` answers in a patch. `Read` still answers everybody else.
+
 A row marshals **flat** — its fields sit beside `id` and `updatedAt`:
 
 ```go
@@ -270,6 +304,11 @@ impl Source for Messages {
     }
 }
 ```
+
+Slow to count? `impl CountingSource` as well (`read_rows`, `count_key`, `count`)
+and `registry.register_counting(topic, source)`: a client asking `deferTotal`
+gets the rows first, the total in a patch. On Quarkus, the source also implements
+`Counting<Q>` (`readRows`, `countKey`, `count`).
 
 The server owns no socket. With axum (feature `axum`):
 `Router::new().route("/ws", livewire::axum::route(server))`. On any other
@@ -380,6 +419,24 @@ does not have that hole.
 about a second, matching the `.fresh` animation. A snapshot marks nothing: it is
 the answer to "what does this window hold", which is also what scrolling asks.
 
+### 4.2b Rows first, total later
+
+When the source can count apart (2.6), do not make the reader wait for the total:
+
+```ts
+readonly source = new LiveWindowDataSource<MessageRow>(() => this.topic.resync(), 100, { deferTotal: true });
+
+// The third argument is what to ask: pass it on.
+this.source.reset((offset, limit, options) => this.topic.window(query, offset, limit, options));
+
+// `length()` is a floor until the total arrives, and this says so.
+readonly counter = computed(() => (this.source.totalPending() ? '…' : `${this.source.length()} messages`));
+```
+
+Forgetting to pass `options` on is harmless and useless: the total comes with the
+rows, as before. Only for a topic that pages: `totalPending()` stays true on one
+that never sends a total.
+
 ### 4.3 A short list
 
 ```ts
@@ -454,8 +511,9 @@ for (const scenario of SCENARIOS) {
 }
 ```
 
-A conforming server exposes `rows` (a new row arrives at the **top**) and
-`still` (never changes).
+A conforming server exposes `rows` (a new row arrives at the **top**), `still`
+(never changes), `mine` (who opened the socket) and `counted` (paged, its total
+counted apart). The comment on `SCENARIOS` is the exact list.
 
 ### Writing a client
 
@@ -617,9 +675,9 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 |---|---|
 | `LivewireModule.forRoot({ path, authorize?, refusal? })` | The gateway. Once. |
 | `@LiveTopic(topic)` | Marks a provider as a source. Found by `DiscoveryService`. |
-| `PagedSource<Filters>` | `readFilters`, `keyOfFilters`, `readPage`, `wake`; `pageSize = 50` |
+| `PagedSource<Filters>` | `readFilters`, `keyOfFilters`, `readPage`, `wake`; `pageSize = 50`; optional `rowsOfPage` + `countOfFilters` |
 | `SingleWindowSource` | `read`, `wake` |
-| `WindowedSource<Q>` | `readQuery`, `keyOf`, `read`, `wake` |
+| `WindowedSource<Q>` | `readQuery`, `keyOf`, `read`, `wake`; optional `rowsOf` + `countOf` + `countKeyOf` |
 | `onChanges(changes, tickMs?, coalesceMs?)` | The usual `wake` |
 | `text(v)` / `whole(v, fallback)` / `limitOf(v, fallback)` | Query readers, clamped |
 | `COALESCE_MS` = 300, `MAX_LIMIT` = 200 | |
@@ -632,10 +690,10 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | | |
 |---|---|
 | `provideLivewire({ path, reconnectMs?, connect? })` | The one socket |
-| `LivewireClient` | `live` signal, `watch(id, topic, query)`, `resync(id)`, `retry()`, `command(name, payload?)`, `notifications(topic)` |
-| `LiveTopic<Row>(client, topic)` | `window(query, offset, limit)`, `open(query)`, `resync()` |
-| `LiveWindowDataSource<Row>(onDrift?, window?)` | `length()` and `pivot()` are **signals**; `track`, `reset`, `ensure`, `at`, `fresh`, `changes`, `disconnect`. Built in an injection context. |
-| `LiveList<Row>` | `apply(frame)` → false on drift; `rows`, `total`, `pivot` signals |
+| `LivewireClient` | `live` signal, `watch(id, topic, query, { deferTotal? })`, `resync(id)`, `retry()`, `command(name, payload?)`, `notifications(topic)` |
+| `LiveTopic<Row>(client, topic)` | `window(query, offset, limit, options?)`, `open(query)`, `resync()` |
+| `LiveWindowDataSource<Row>(onDrift?, window?, { deferTotal? })` | `length()`, `pivot()` and `totalPending()` are **signals**; `track`, `reset`, `ensure`, `at`, `fresh`, `changes`, `disconnect`. Built in an injection context. |
+| `LiveList<Row>({ deferTotal, offset?, length? }?)` | `apply(frame)` → false on drift; `rows`, `total`, `pivot`, `totalPending` signals |
 | `liveLabels(client, topic, query?)` | `Observable<{ id, label }[]>` |
 | `LiveIndicatorComponent` | `<lw-live-indicator>`, `--lw-live` / `--lw-down` |
 
@@ -648,6 +706,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | `Registry.Handle(name, Command)` | A command — level 2 |
 | `Source` | `ReadQuery(json.RawMessage) (any, error)`, `Key(any) string`, `Wake() <-chan struct{}`, `Read(ctx, any) (Window, error)` |
 | `WakerWithContext` | Optional, beside `Wake`: `WakeContext(ctx) <-chan struct{}`, called once per read (one per distinct key) instead of `Wake`; one channel per call, all of them sent on, each forgotten when its `ctx` ends |
+| `Counter` | Optional: `WakerWithContext` plus `ReadRows(ctx, any) (Window, error)`, `CountKey(any) string`, `Count(ctx, any) (int, error)`; the total can then come after the rows |
 | `Row{ID, UpdatedAt, Data}` / `Window{Rows, Total *int, Pivot *int}` | |
 | `Text` / `Whole` / `LimitOf`, `CoalesceDefault`, `MaxLimit` | |
 
@@ -661,6 +720,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | `serve(&server, opening, incoming, outgoing)` / `TextSink` | Any transport carrying text frames |
 | `livewire::axum::route(server)` | Feature `axum` |
 | `Source` | `read_query(&Value, &Opening)`, `key(&Q)`, `wake(&Q) -> Wake`, `async read(&Q) -> Result<Window, Error>` |
+| `CountingSource: Source`, `.register_counting(topic, source)` | `async read_rows(&Q)`, `count_key(&Q)`, `async count(&Q) -> Result<u64, Error>` |
 | `Signal` (`notify`, `wake`), `Wake::never()` / `from_stream` | |
 | `Opening` | `header`, `cookie`, `query_param`, `extensions`, `headers`, `uri`; `From<http::request::Parts>` |
 | `Row::new(id, version).with(field, value)` / `Row::of(…, &T)`, `Window::new(rows).total(n).pivot(p)` | |
@@ -671,7 +731,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | | |
 |---|---|
 | `new MockServer({ authorize?, refusal?, onTraffic? })` | |
-| `.register(topic, { readQuery?, windowFor })`, `.connect()`, `.touched(topic?)` | |
+| `.register(topic, { readQuery?, windowFor, countFor?, countKey? })`, `.connect()`, `.touched(topic?)` | |
 | `SCENARIOS` / `scenariosFor(level)`, `Conversation`, `Wire` | The server suite |
 | `CLIENT_SCENARIOS` / `clientScenariosFor(level)`, `Consumer` | The client suite |
 | `.handle(name, command)`, `.notify(topic, payload?)` | Level 2, in memory |
@@ -683,6 +743,8 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 { "event": "subscribe",   "data": { "id": "messages:3", "topic": "messages",
                                     "query": { "search": "delay", "offset": 100, "limit": 50 } } }
 { "event": "unsubscribe", "data": { "id": "messages:3" } }
+// "deferTotal": true beside "query" asks for the rows first: the snapshot may
+// come without "total", which then follows in a patch
 
 // client → server, level 2
 { "event": "command", "data": { "id": "c-17", "name": "flight.acknowledge", "payload": { … } } }

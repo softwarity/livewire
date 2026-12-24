@@ -79,8 +79,8 @@ interface Scenario {
     <p>Each names the clause it defends. A rule with no scenario is a rule that will be broken quietly.</p>
 
     <div class="callout">
-      The last five are <strong>level 2</strong> — commands and notifications, which a server may not
-      implement at all. <code>scenariosFor(1)</code> leaves them out, <code>scenariosFor(2)</code> asks
+      Some are <strong>level 2</strong> — a deferred total, commands, notifications — which a server may
+      not implement at all. <code>scenariosFor(1)</code> leaves them out, <code>scenariosFor(2)</code> asks
       for them: saying which level a fixture claims is what keeps a skipped scenario from looking like a
       passing one.
     </div>
@@ -144,10 +144,11 @@ interface Scenario {
     <app-code lang="ts" [code]="harness" />
 
     <div class="callout">
-      A conforming server exposes three topics for the suite to drive: <code>rows</code>, where a new row
-      arrives at the <em>top</em>, <code>still</code>, which never changes, and <code>mine</code>, one row
-      naming who opened the socket (<code>?caller=</code> of its URL). Between them they cover arrival,
-      movement, silence, and who is asking.
+      A conforming server exposes four topics for the suite to drive: <code>rows</code>, where a new row
+      arrives at the <em>top</em>, <code>still</code>, which never changes, <code>mine</code>, one row
+      naming who opened the socket (<code>?caller=</code> of its URL), and <code>counted</code>, a paged
+      list whose total is counted apart. Between them they cover arrival, movement, silence, who is
+      asking, and a total that comes later.
     </div>
 
     <h3>What it caught</h3>
@@ -229,6 +230,8 @@ cd rust && cargo test --all-features`;
     { spec: '§6', name: 'ignores a frame carrying another subscription id' },
     { spec: '§3.3', name: 'closes with an unsubscribe naming the id it opened' },
     { spec: '§6', name: 'subscribes again by itself after the socket drops' },
+    { spec: '§5.6', name: 'asks to defer the total only when told to — level 2' },
+    { spec: '§5.6', name: 'shows the rows before a deferred total, and takes the total when it comes — level 2' },
     { spec: '§6.1', name: 'a command is answered, and the answer says whether it was done — level 2' },
     { spec: '§6.1', name: 'a command the server does not know is answered too, with a reason — level 2' },
     { spec: '§6.2', name: 'a notification is handed over under its topic, with nothing to apply — level 2' },
@@ -256,6 +259,14 @@ cd rust && cargo test --all-features`;
     { spec: '§5', name: 'a late subscription gets a snapshot of where things are' },
     { spec: '§5.5', name: 'a source answers by who opened the socket, not by what the query claims' },
     { spec: '§5.5', name: 'two callers asking the same query do not share a window' },
+    { spec: '§5.6', name: 'a total nobody asked to defer is in the snapshot' },
+    { spec: '§5.6', name: 'a source that cannot count apart answers a deferral as if nothing was asked' },
+    { spec: '§5.6', name: 'a deferred total follows the rows, in a patch that changes nothing else — level 2' },
+    { spec: '§5.6', name: 'a window moving within a counted list is answered with the total at once — level 2' },
+    { spec: '§5.6', name: 'another list is counted for itself — level 2' },
+    { spec: '§5.6', name: 'a change is followed by the new total — level 2' },
+    { spec: '§5.6', name: 'closing before the total is counted leaves nothing to send — level 2' },
+    { spec: '§5.6', name: 'replacing before the total is counted sends only the new one — level 2' },
     { spec: '§6.1', name: 'answers a command with exactly one ack, carrying its id — level 2' },
     { spec: '§6.1', name: 'answers a command it does not know with ok:false and a reason — level 2' },
     { spec: '§6.1', name: 'a command that changes the data reaches an open window the ordinary way — level 2' },

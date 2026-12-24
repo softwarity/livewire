@@ -42,5 +42,10 @@ export interface LiveSource<Q = JsonValue> {
    * leaves it out of its signature.
    */
   readQuery(raw: JsonValue | undefined, opening: IncomingMessage): Q;
-  watch(query: Q): Observable<LiveWindow>;
+  /**
+   * `deferTotal` is true when the client would rather have the rows before the
+   * total - SPEC §5.6. A source that cannot count apart ignores it; one that can
+   * emits its window without `total`, then again with it.
+   */
+  watch(query: Q, deferTotal?: boolean): Observable<LiveWindow>;
 }

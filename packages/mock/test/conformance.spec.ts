@@ -36,6 +36,22 @@ describe('conformance: the in-memory server', () => {
       .register('still', {
         windowFor: (): LiveWindow => ({ rows: [{ id: 'always', updatedAt: 'v1' }], total: 1 }),
       })
+      // Counted apart from reading its rows, and slower - SPEC §5.6.
+      .register<{ list: string; offset: number; limit: number }>('counted', {
+        windowFor: ({ offset, limit }): LiveWindow => ({
+          rows: [
+            ...Array.from({ length: arrivals }, (_, index) => `new-${arrivals - index}`),
+            ...['r1', 'r2', 'r3', 'r4', 'r5'],
+          ]
+            .slice(offset, offset + limit)
+            .map((id) => ({ id, updatedAt: 'v1' })),
+          total: 5 + arrivals,
+        }),
+        countFor: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return 5 + arrivals;
+        },
+      })
       // Who opened the connection, whatever the query claims - SPEC §5.5.
       .register('mine', {
         readQuery: (_raw, opening) => (opening as { caller?: string } | undefined)?.caller ?? 'anonymous',
@@ -101,6 +117,87 @@ describe('conformance: the in-memory server', () => {
       }
     });
   }
+});
+
+describe('the in-memory server, deferring a total', () => {
+  /** A list whose counts are held until the test answers them. */
+  function countedServer(): {
+    ask: (id: string, query: object, deferTotal?: unknown) => void;
+    leave: (id: string) => void;
+    frames: { id: string; type: string; total?: number }[];
+    counts: ((total: number) => void)[];
+    server: MockServer;
+  } {
+    const frames: { id: string; type: string; total?: number }[] = [];
+    const counts: ((total: number) => void)[] = [];
+    const server = new MockServer().register('rows', {
+      windowFor: () => ({ rows: [{ id: 'a', updatedAt: 'v1' }], total: 99 }),
+      countFor: () => new Promise<number>((resolve) => counts.push(resolve)),
+    });
+    const socket = server.connect();
+    socket.onmessage = (frame) => frames.push(JSON.parse(frame).data);
+    const send = (event: string, data: object): void => socket.send(JSON.stringify({ event, data }));
+    return {
+      ask: (id, query, deferTotal = true) => send('subscribe', { id, topic: 'rows', query, deferTotal }),
+      leave: (id) => send('unsubscribe', { id }),
+      frames,
+      counts,
+      server,
+    };
+  }
+
+  const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it('counts nothing for a client that did not ask, whatever else it wrote', async () => {
+    const { ask, frames, counts } = countedServer();
+    await settled();
+    ask('a', {}, false);
+    ask('b', {}, 'yes');
+
+    expect(frames.map((frame) => frame.total)).toEqual([99, 99]);
+    expect(counts).toHaveLength(0);
+  });
+
+  it('counts once for two windows of one list, and again for another list', async () => {
+    const { ask, counts } = countedServer();
+    await settled();
+    ask('a', { search: 'x', offset: 0, limit: 10 });
+    ask('b', { search: 'x', offset: 10, limit: 10 });
+    expect(counts).toHaveLength(1);
+
+    ask('c', { search: 'y', offset: 0, limit: 10 });
+    expect(counts).toHaveLength(2);
+  });
+
+  it('drops the answer of a count nobody waits for any more', async () => {
+    const { ask, leave, frames, counts } = countedServer();
+    await settled();
+    ask('a', {});
+    leave('a');
+    ask('b', {});
+    expect(counts).toHaveLength(2);
+
+    counts[0](1);
+    await settled();
+    expect(frames.map((frame) => frame.total)).toEqual([undefined, undefined]);
+
+    counts[1](7);
+    await settled();
+    expect(frames.at(-1)).toMatchObject({ id: 'b', type: 'patch', total: 7 });
+  });
+
+  it('forgets a total nobody watches when the data changes', async () => {
+    const { ask, leave, counts, server } = countedServer();
+    await settled();
+    ask('a', {});
+    counts[0](7);
+    await settled();
+    leave('a');
+
+    server.touched('rows');
+    ask('b', {});
+    expect(counts).toHaveLength(2);
+  });
 });
 
 describe('the in-memory server, beyond the contract', () => {

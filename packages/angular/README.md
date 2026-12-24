@@ -47,6 +47,24 @@ constructor() {
 <lw-live-indicator />
 ```
 
+## A total that comes later
+
+A big table is slow to count, and the rows wait for it. Ask for them first:
+
+```ts
+readonly source = new LiveWindowDataSource<MessageRow>(() => this.topic.resync(), 100, { deferTotal: true });
+
+// The third argument is what to ask: pass it on.
+this.source.reset((offset, limit, options) => this.topic.window(query, offset, limit, options));
+
+// `length()` is a floor until the total arrives, and this says so.
+readonly counter = computed(() => (this.source.totalPending() ? '…' : `${this.source.length()} messages`));
+```
+
+Scrolling keeps the length known; a new question starts from none. The source
+has to be able to count apart: one that cannot sends both at once, as without the
+option. For a topic that pages: one that never sends a total would stay pending.
+
 ## Commands and notifications
 
 ```ts

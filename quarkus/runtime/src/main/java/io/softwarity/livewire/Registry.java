@@ -3,8 +3,10 @@ package io.softwarity.livewire;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import org.jboss.logging.Logger;
@@ -31,32 +33,65 @@ final class Registry {
      */
     static final Duration COALESCE_DEFAULT = Duration.ofMillis(300);
 
+    /**
+     * How long a total outlives its last watcher. A client that scrolls closes one window before
+     * it opens the next, and must not have the list counted again for it.
+     */
+    static final Duration COUNT_LINGER = Duration.ofSeconds(30);
+
     private static final Logger LOG = Logger.getLogger(Registry.class);
 
     private final Vertx vertx;
     private final long coalesce;
+    private final long linger;
     private final Map<String, Shared> windows = new HashMap<>();
+    private final Map<String, Total> totals = new HashMap<>();
 
     Registry(Vertx vertx, Duration coalesce) {
+        this(vertx, coalesce, COUNT_LINGER);
+    }
+
+    Registry(Vertx vertx, Duration coalesce, Duration linger) {
         this.vertx = vertx;
         this.coalesce = Math.max(1, coalesce.toMillis());
+        this.linger = Math.max(1, linger.toMillis());
     }
 
     /**
      * Watches the window a question answers: {@code watcher} receives it now if it is already
      * known, then every time it moves. Answers how to stop watching.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @SuppressWarnings("rawtypes")
     Runnable watch(String topic, Source source, Object query, Consumer<Window> watcher) {
-        String key = topic + '\u0000' + source.key(query);
+        return watch(topic, source, query, false, watcher);
+    }
+
+    /** The same, the total coming after the rows when that is asked for and the source can. */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    Runnable watch(String topic, Source source, Object query, boolean deferTotal, Consumer<Window> watcher) {
+        Counting counting = deferTotal && Contextual.unwrapped(source) instanceof Counting<?> able ? able : null;
+        // Two reads of one question when some watchers defer and others do not: they are not
+        // sent the same windows.
+        String key = topic + (counting == null ? '\u0000' : '\u0001') + source.key(query);
+        String countKey = counting == null ? null : topic + '\u0000' + counting.countKey(query);
         Shared shared;
+        Total started = null;
         long id;
         boolean fresh = false;
         synchronized (this) {
             shared = windows.get(key);
             if (shared == null) {
                 shared = new Shared(key, source, query);
+                shared.counting = counting;
                 windows.put(key, shared);
+                if (counting != null) {
+                    Total total = totals.get(countKey);
+                    if (total == null) {
+                        total = started = new Total(countKey, source, counting, query);
+                        totals.put(countKey, total);
+                    }
+                    follow(total, shared);
+                }
                 fresh = true;
             }
             id = shared.next++;
@@ -67,6 +102,9 @@ final class Registry {
             if (!fresh && shared.last != null) {
                 watcher.accept(shared.last);
             }
+        }
+        if (started != null) {
+            start(started);
         }
         if (fresh) {
             start(shared);
@@ -80,13 +118,21 @@ final class Registry {
         return windows.size();
     }
 
+    /** How many totals are held: what the tests check the cleanup by. */
+    synchronized int counts() {
+        return totals.size();
+    }
+
     private void leave(Shared shared, long id) {
         synchronized (this) {
             shared.watchers.remove(id);
             if (!shared.watchers.isEmpty()) {
                 return;
             }
-            windows.remove(shared.key);
+            windows.remove(shared.key, shared);
+            if (shared.total != null) {
+                unfollow(shared.total, shared);
+            }
         }
         synchronized (shared) {
             shared.stopped = true;
@@ -136,9 +182,14 @@ final class Registry {
             }
             shared.reading = true;
         }
-        vertx.<Window>executeBlocking(() -> shared.source.read(shared.query), false).onComplete(done -> {
+        vertx.<Window>executeBlocking(() -> shared.counting == null ? shared.source.read(shared.query)
+                : shared.counting.readRows(shared.query), false).onComplete(done -> {
             if (done.succeeded() && done.result() != null) {
-                publish(shared, done.result());
+                if (shared.counting == null) {
+                    publish(shared, done.result());
+                } else {
+                    publishRows(shared, done.result());
+                }
             } else if (done.failed()) {
                 // A read that failed is not a window that emptied: saying nothing leaves the
                 // screen on what it had, the truthful answer until the next read succeeds.
@@ -152,6 +203,140 @@ final class Registry {
             }
             if (again) {
                 gather(shared);
+            }
+        });
+    }
+
+    /** Publishes the rows just read, with the total as last known (SPEC §5.6). */
+    private synchronized void publishRows(Shared shared, Window rows) {
+        shared.rows = rows;
+        publish(shared, new Window(rows.rows(), shared.total.value, rows.pivot()));
+    }
+
+    // ── The totals counted apart (SPEC §5.6). Their state is guarded by the registry itself.
+
+    /** Called with the registry locked, and so is {@link #unfollow}. */
+    private void follow(Total total, Shared shared) {
+        if (total.lingering >= 0) {
+            vertx.cancelTimer(total.lingering);
+            total.lingering = -1;
+        }
+        total.followers.add(shared);
+        shared.total = total;
+    }
+
+    private void unfollow(Total total, Shared shared) {
+        total.followers.remove(shared);
+        if (!total.followers.isEmpty() || total.stopped) {
+            return;
+        }
+        boolean outdated = total.timer >= 0 || total.again;
+        if (outdated || !total.fresh && !total.running) {
+            forget(total);
+            return;
+        }
+        // Known, or about to be: kept a while for the window a scroll opens next.
+        total.lingering = vertx.setTimer(linger, timer -> {
+            synchronized (this) {
+                if (total.lingering == timer) {
+                    forget(total);
+                }
+            }
+        });
+    }
+
+    private void forget(Total total) {
+        total.stopped = true;
+        totals.remove(total.key, total);
+        for (long timer : new long[] { total.timer, total.lingering }) {
+            if (timer >= 0) {
+                vertx.cancelTimer(timer);
+            }
+        }
+        total.timer = total.lingering = -1;
+        if (total.wake != null) {
+            total.wake.cancel();
+        }
+    }
+
+    private void start(Total total) {
+        // The wake first, then the count: a change landing between the two counts again.
+        Multi<?> wake = total.source.wake();
+        Cancellable following = wake.subscribe().with(
+                woken -> outdate(total),
+                failure -> LOG.warnf(failure, "livewire: the wake of the total of %s failed, it counts no more", total.key));
+        synchronized (this) {
+            total.wake = following;
+            if (total.stopped) {
+                following.cancel();
+                return;
+            }
+        }
+        count(total);
+    }
+
+    /**
+     * A change. Somebody follows the total: it is counted again once the burst has gathered.
+     * Nobody does: it is dropped, since what it lingered for is being right without a count.
+     */
+    private synchronized void outdate(Total total) {
+        if (total.stopped) {
+            return;
+        }
+        if (total.followers.isEmpty()) {
+            forget(total);
+            return;
+        }
+        total.fresh = false;
+        gather(total);
+    }
+
+    private void gather(Total total) {
+        if (total.timer < 0) {
+            total.timer = vertx.setTimer(coalesce, timer -> {
+                synchronized (this) {
+                    total.timer = -1;
+                }
+                count(total);
+            });
+        }
+    }
+
+    /** Counts on a worker, one at a time per list; a change during a count counts again after it. */
+    @SuppressWarnings("unchecked")
+    private void count(Total total) {
+        synchronized (this) {
+            if (total.stopped) {
+                return;
+            }
+            if (total.running) {
+                total.again = true;
+                return;
+            }
+            total.running = true;
+        }
+        vertx.<Integer>executeBlocking(() -> total.counting.count(total.query), false).onComplete(done -> {
+            synchronized (this) {
+                total.running = false;
+                if (total.stopped) {
+                    return;
+                }
+                if (done.succeeded()) {
+                    total.value = done.result();
+                    total.fresh = total.timer < 0 && !total.again;
+                    for (Shared shared : List.copyOf(total.followers)) {
+                        if (shared.rows != null) {
+                            publishRows(shared, shared.rows);
+                        }
+                    }
+                } else {
+                    // A count that failed says nothing: the screens keep the total they had.
+                    LOG.warnf(done.cause(), "livewire: counting %s failed", total.key);
+                }
+                if (total.again) {
+                    total.again = false;
+                    gather(total);
+                }
             }
         });
     }
@@ -189,11 +374,46 @@ final class Registry {
         boolean reading;
         boolean again;
         boolean stopped;
+        /** Set when the total comes after the rows: how to read them alone, and what it shares. */
+        @SuppressWarnings("rawtypes")
+        Counting counting;
+        Total total;
+        /** The rows as last read, for when only the total moves. */
+        Window rows;
 
         @SuppressWarnings("rawtypes")
         Shared(String key, Source source, Object query) {
             this.key = key;
             this.source = source;
+            this.query = query;
+        }
+    }
+
+    /** The length of one list, shared by every window of it that had its total deferred. */
+    private static final class Total {
+
+        final String key;
+        @SuppressWarnings("rawtypes")
+        final Source source;
+        @SuppressWarnings("rawtypes")
+        final Counting counting;
+        final Object query;
+        final Set<Shared> followers = new LinkedHashSet<>();
+        Integer value;
+        /** Whether nothing changed since it was counted. */
+        boolean fresh;
+        boolean running;
+        boolean again;
+        boolean stopped;
+        long timer = -1;
+        long lingering = -1;
+        Cancellable wake;
+
+        @SuppressWarnings("rawtypes")
+        Total(String key, Source source, Counting counting, Object query) {
+            this.key = key;
+            this.source = source;
+            this.counting = counting;
             this.query = query;
         }
     }

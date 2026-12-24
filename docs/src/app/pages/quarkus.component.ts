@@ -77,6 +77,16 @@ import { CodeComponent } from '../code/code.component';
 
     <app-code lang="java" [code]="row" />
 
+    <h3>A total that comes later</h3>
+
+    <p>
+      When counting takes longer than reading a page, count apart: a client asking
+      <code>deferTotal</code> gets the rows at once and the total when it is counted. Scrolling does not
+      count again, a change does. A client that does not ask is answered as before.
+    </p>
+
+    <app-code lang="java" [code]="deferred" />
+
     <h3>What the registry does for you</h3>
 
     <ul>
@@ -130,6 +140,13 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class QuarkusComponent {
+  protected readonly deferred = `public class MessagesSource implements Source<MessageQuery>, Counting<MessageQuery> {
+    …
+    public Window readRows(MessageQuery q) { return Window.of(rows(q)); }   // read, without counting
+    public String countKey(MessageQuery q) { return q.search(); }           // key, without offset nor limit
+    public int count(MessageQuery q) { return total(q); }
+}`;
+
   protected readonly install = `<dependency>
     <groupId>io.softwarity</groupId>
     <artifactId>quarkus-livewire</artifactId>

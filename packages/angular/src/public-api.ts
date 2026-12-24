@@ -1,7 +1,8 @@
 export { LivewireClient, LIVEWIRE_CONFIG } from './lib/livewire.client';
-export type { LivewireConfig, LivewireSocket } from './lib/livewire.client';
+export type { LivewireConfig, LivewireSocket, WatchOptions } from './lib/livewire.client';
 export { provideLivewire } from './lib/provide-livewire';
 export { LiveList } from './lib/live-list';
+export type { DeferredTotal } from './lib/live-list';
 export { LiveTopic, liveLabels } from './lib/live-topic';
 export { LiveWindowDataSource } from './lib/live-window.datasource';
 export { LiveIndicatorComponent } from './lib/live-indicator.component';

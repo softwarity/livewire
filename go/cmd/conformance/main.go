@@ -12,6 +12,7 @@
 //   - `rows`  a list whose newest row arrives at the top
 //   - `still` a window that never changes
 //   - `mine`  one row, who opened the socket (`?caller=` of its URL)
+//   - `counted` a paged list, counted apart from reading it, and slower
 //
 // POST /touch makes an arrival happen.
 package main
@@ -26,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	livewire "github.com/softwarity/livewire/go"
 )
@@ -110,6 +112,63 @@ func (m mine) Read(_ context.Context, query any) (livewire.Window, error) {
 	return livewire.Window{Rows: []livewire.Row{{ID: query.(string), UpdatedAt: "v1"}}, Total: &total}, nil
 }
 
+// counted is `rows` over a longer list, paged, whose total takes its time -
+// SPEC §5.6.
+type counted struct{ feed *feed }
+
+type countedQuery struct {
+	list          string
+	offset, limit int
+}
+
+var _ livewire.Counter = counted{}
+
+func (c counted) ReadQuery(raw json.RawMessage) (any, error) {
+	asked := map[string]any{}
+	_ = json.Unmarshal(raw, &asked)
+	return countedQuery{
+		list:   livewire.Text(asked, "list"),
+		offset: livewire.Whole(asked, "offset", 0),
+		limit:  livewire.LimitOf(asked, "limit", 50),
+	}, nil
+}
+func (c counted) Key(query any) string {
+	asked := query.(countedQuery)
+	return fmt.Sprintf("%s|%d|%d", asked.list, asked.offset, asked.limit)
+}
+func (c counted) CountKey(query any) string                   { return query.(countedQuery).list }
+func (c counted) Wake() <-chan struct{}                       { return c.feed.wake() }
+func (c counted) WakeContext(context.Context) <-chan struct{} { return c.feed.wake() }
+
+func (c counted) Read(ctx context.Context, query any) (livewire.Window, error) {
+	window, _ := c.ReadRows(ctx, query)
+	total := c.feed.count() + 5
+	window.Total = &total
+	return window, nil
+}
+
+func (c counted) ReadRows(_ context.Context, query any) (livewire.Window, error) {
+	asked := query.(countedQuery)
+	list := make([]livewire.Row, 0)
+	for index := c.feed.count(); index > 0; index-- {
+		list = append(list, livewire.Row{ID: fmt.Sprintf("new-%d", index), UpdatedAt: "v1"})
+	}
+	for index := 1; index <= 5; index++ {
+		list = append(list, livewire.Row{ID: fmt.Sprintf("r%d", index), UpdatedAt: "v1"})
+	}
+	from := min(asked.offset, len(list))
+	return livewire.Window{Rows: list[from:min(from+asked.limit, len(list))]}, nil
+}
+
+func (c counted) Count(ctx context.Context, _ any) (int, error) {
+	select {
+	case <-time.After(100 * time.Millisecond):
+		return c.feed.count() + 5, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
 func main() {
 	address := flag.String("addr", "127.0.0.1:0", "where to listen")
 	flag.Parse()
@@ -121,6 +180,7 @@ func main() {
 	registry.Register("rows", rows{feed: shared})
 	registry.Register("still", still{feed: shared})
 	registry.RegisterWithContext("mine", mine{feed: shared})
+	registry.Register("counted", counted{feed: shared})
 
 	server := livewire.NewServer(registry, livewire.Options{
 		Logger:  slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),

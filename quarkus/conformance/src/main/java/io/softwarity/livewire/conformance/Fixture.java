@@ -12,10 +12,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.operators.multi.processors.BroadcastProcessor;
+import io.softwarity.livewire.Counting;
 import io.softwarity.livewire.LiveCommand;
 import io.softwarity.livewire.LiveCommands;
 import io.softwarity.livewire.LiveTopic;
 import io.softwarity.livewire.Livewire;
+import io.softwarity.livewire.Queries;
 import io.softwarity.livewire.Row;
 import io.softwarity.livewire.Source;
 import io.softwarity.livewire.SourceWithContext;
@@ -30,6 +32,7 @@ import io.vertx.ext.web.RoutingContext;
  * <li>{@code rows}: a list whose newest row arrives at the top;</li>
  * <li>{@code still}: a window that never changes;</li>
  * <li>{@code mine}: one row, who opened the socket ({@code ?caller=} of its URL);</li>
+ * <li>{@code counted}: a paged list, counted apart from reading it, and slower;</li>
  * <li>commands {@code touch} (an arrival) and {@code announce} (a notification);</li>
  * <li>{@code POST /touch}: an arrival, outside the socket.</li>
  * </ul>
@@ -160,6 +163,66 @@ public class Fixture {
         @Override
         public Window read(String caller) {
             return Window.page(List.of(Row.of(caller, "v1")), 1);
+        }
+    }
+
+    public record Page(String list, int offset, int limit) {
+    }
+
+    /** {@code rows} over a longer list, paged, whose total takes its time — SPEC §5.6. */
+    @LiveTopic("counted")
+    @ApplicationScoped
+    public static class Counted implements Source<Page>, Counting<Page> {
+
+        @Inject
+        Feed feed;
+
+        @Override
+        public Page readQuery(JsonNode raw) {
+            return new Page(Queries.text(raw, "list"), Queries.whole(raw, "offset", 0),
+                    Queries.limitOf(raw, "limit", 50));
+        }
+
+        @Override
+        public String key(Page page) {
+            return page.toString();
+        }
+
+        @Override
+        public String countKey(Page page) {
+            return String.valueOf(page.list());
+        }
+
+        @Override
+        public Multi<?> wake() {
+            return feed.changes();
+        }
+
+        @Override
+        public Window read(Page page) {
+            return Window.page(readRows(page).rows(), feed.arrivals() + 5);
+        }
+
+        @Override
+        public Window readRows(Page page) {
+            List<Row> rows = new ArrayList<>();
+            for (int index = feed.arrivals(); index > 0; index--) {
+                rows.add(Row.of("new-" + index, "v1"));
+            }
+            for (int index = 1; index <= 5; index++) {
+                rows.add(Row.of("r" + index, "v1"));
+            }
+            return Window.of(rows.stream().skip(page.offset()).limit(page.limit()).toList());
+        }
+
+        @Override
+        public int count(Page page) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return feed.arrivals() + 5;
         }
     }
 
