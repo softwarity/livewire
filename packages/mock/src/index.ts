@@ -94,6 +94,11 @@ export interface MockServerOptions {
   authorize?: (opening: JsonValue | undefined) => boolean;
   refusal?: (opening: JsonValue | undefined) => string;
   /**
+   * How many subscriptions one connection may hold open - SPEC §3.4. Absent or
+   * 0 sets no limit. One too many is answered by an error under its id.
+   */
+  maxSubscriptionsPerConnection?: number;
+  /**
    * Every frame, both ways, as it goes past.
    *
    * What makes a demo teach the protocol rather than only show a list moving.
@@ -165,6 +170,20 @@ export class MockServer {
     this.outdate(topic);
     for (const client of this.clients) {
       client.refresh(topic);
+    }
+  }
+
+  /**
+   * Reads every open subscription again as if it had just been opened, or those
+   * of one topic - SPEC §3.5.
+   *
+   * For when what a caller may see has changed, rather than the rows: the source
+   * is asked `readQuery` again, and the client gets a fresh snapshot. A query it
+   * now refuses closes that subscription, with an error.
+   */
+  renew(topic?: string): void {
+    for (const client of [...this.clients]) {
+      client.renew(topic);
     }
   }
 
@@ -281,6 +300,8 @@ class Client {
   private readonly open = new Map<
     string,
     {
+      /** As it was received, to be read again by a renewal - SPEC §3.5. */
+      asked: SubscribeFrame;
       topic: string;
       query: unknown;
       /** The list whose total this window waits for, when it asked to - SPEC §5.6. */
@@ -347,20 +368,58 @@ class Client {
       // No id, nothing to answer under.
       return;
     }
+    // One more, not one that moves: an open id keeps its place - SPEC §3.4.
+    const cap = this.options.maxSubscriptionsPerConnection ?? 0;
+    if (cap > 0 && this.open.size >= cap && !this.open.has(frame.id)) {
+      const reason = `Too many subscriptions on this connection: ${cap} at most`;
+      this.push({ id: frame.id, type: 'error', reason });
+      return;
+    }
+    const refused = this.openFor(frame);
+    if (refused !== null) {
+      this.push({ id: frame.id, type: 'error', reason: refused });
+    }
+  }
+
+  /** Opens what a frame asks for, or answers why not and opens nothing. */
+  private openFor(frame: SubscribeFrame): string | null {
     const source = this.server.find(frame.topic);
     if (!source) {
-      this.push({ id: frame.id, type: 'error', reason: `No topic '${frame.topic}'` });
-      return;
+      return `No topic '${frame.topic}'`;
     }
 
     // Subscribing under an open id replaces it, and the sequence restarts.
     // Nothing is shared between subscriptions here, so what the source takes
     // from the opening cannot reach another caller's window - SPEC §5.5.
-    const query = source.readQuery ? source.readQuery(frame.query, this.opening) : frame.query;
+    let query: unknown;
+    try {
+      query = source.readQuery ? source.readQuery(copyOf(frame.query), this.opening) : frame.query;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
     const counting = frame.deferTotal === true && source.countFor ? countKeyOf(frame.topic, source, query) : null;
-    this.open.set(frame.id, { topic: frame.topic, query, counting, sent: null, signature: '', sequence: 0 });
+    const { id, topic } = frame;
+    this.open.set(id, { asked: frame, topic, query, counting, sent: null, signature: '', sequence: 0 });
     this.server.released();
-    this.publish(frame.id);
+    this.publish(id);
+    return null;
+  }
+
+  /** Every open subscription, or those of a topic, as if just opened - SPEC §3.5. */
+  renew(topic?: string): void {
+    for (const [id, subscription] of [...this.open]) {
+      // Still the one that was open: a frame just sent may have had the client
+      // close or move another.
+      if ((topic && subscription.topic !== topic) || this.open.get(id) !== subscription) {
+        continue;
+      }
+      const refused = this.openFor(subscription.asked);
+      if (refused !== null) {
+        this.open.delete(id);
+        this.server.released();
+        this.push({ id, type: 'error', reason: refused });
+      }
+    }
   }
 
   /** The lists whose total this connection's windows want, by key. */
@@ -472,6 +531,14 @@ class Client {
     this.server.released();
     this.socket.onclose?.(1000, '');
   }
+}
+
+/**
+ * What a source is given of a query, so that what it does to it is not what a
+ * renewal reads again. Not `structuredClone`, which a jsdom test may lack.
+ */
+function copyOf(query: JsonValue | undefined): JsonValue | undefined {
+  return query === undefined ? undefined : (JSON.parse(JSON.stringify(query)) as JsonValue);
 }
 
 /** Under which total a window's list is counted - see `MockSource.countKey`. */

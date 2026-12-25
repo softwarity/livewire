@@ -98,6 +98,33 @@ import { CodeComponent } from '../code/code.component';
       <li><strong>A failed read publishes nothing.</strong> It is logged; the subscription stays open and the next wake tries again.</li>
     </ul>
 
+    <h3>Too many subscriptions on one connection</h3>
+
+    <app-code lang="properties" [code]="cap" />
+
+    <p>
+      One more is answered by an error under its id and opens nothing; the connection and its other
+      subscriptions go on. Moving an open one is not one more, and an unsubscribe frees a place. No limit
+      unless you set one. It is per connection, and a user has one per tab: count what one tab opens.
+    </p>
+
+    <h3>When what a caller may see has changed</h3>
+
+    <app-code lang="java" [code]="renewal" />
+
+    <p>
+      Every open subscription, on every connection, is read again as if it had just been opened:
+      <code>readQuery</code> is called again with the query the client sent and the request that opened the
+      socket, and the client gets a fresh snapshot. A query it now refuses closes that subscription, with
+      an error. It runs on each socket's event loop, where <code>readQuery</code> must not block.
+    </p>
+
+    <div class="callout warn">
+      <strong>Look the rights up where the query is read, and put them in the query and its key.</strong> A
+      source that only looks them up while reading rows may be answered by a read already shared. Rights
+      carried by the token are as old as the connection: only a reconnection brings new ones.
+    </div>
+
     <h3>Commands and notifications</h3>
 
     <p>
@@ -140,6 +167,13 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class QuarkusComponent {
+  protected readonly cap = `livewire.max-subscriptions-per-connection=20`;
+
+  protected readonly renewal = `@Inject Livewire livewire;
+
+livewire.renew();           // every topic
+livewire.renew("messages"); // that one alone`;
+
   protected readonly deferred = `public class MessagesSource implements Source<MessageQuery>, Counting<MessageQuery> {
     …
     public Window readRows(MessageQuery q) { return Window.of(rows(q)); }   // read, without counting

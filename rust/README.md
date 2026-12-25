@@ -2,7 +2,7 @@
 
 Live query synchronisation: a client subscribes to a question, receives its
 answer, then every answer after it. This is the Rust server of the
-[Livewire protocol](../packages/protocol/SPEC.md). It passes the same twenty-seven
+[Livewire protocol](../packages/protocol/SPEC.md). It passes the same thirty-six
 conformance scenarios as the in-memory, NestJS, Go and Quarkus servers, level 2
 included.
 
@@ -145,6 +145,39 @@ opening.headers() / uri() / method()
 Who is asking is read there, never in the query, which the client writes and
 could fill with someone else — and it is part of the key, so two callers asking
 the same query never share a window.
+
+## Too many subscriptions on one connection
+
+```rust
+Options::default().max_subscriptions_per_connection(20)
+```
+
+One more is answered by an error under its id and opens nothing; the connection
+and its other subscriptions go on (SPEC §3.4). Moving an open one is not one
+more, and an unsubscribe frees a place. No limit unless you set one. It is per
+connection, and a user has one per tab: count what one tab opens.
+
+## When what a caller may see has changed
+
+```rust
+server.renew();                 // every topic
+server.renew_topic("messages"); // that one alone
+```
+
+Every open subscription, on every connection, is read again as if it had just
+been opened: `read_query` is called again with the query the client sent
+and the request that opened the socket, and the client gets a fresh snapshot
+(SPEC §3.5). Call it once the new rights can be read. It returns once
+every query was read again, and is called inside a Tokio runtime. Not from a
+`read_query`.
+
+- **Look the rights up where the query is read, and put them in the query and its
+  key.** A source that only looks them up while reading rows may be answered by a
+  read already shared.
+- A query refused at a renewal closes that subscription, with an error. To empty a
+  list rather than close it, answer an empty window.
+- Rights carried by the token are as old as the connection: only a reconnection
+  brings new ones.
 
 ## Commands and notifications
 

@@ -13,13 +13,16 @@
 //   - `still` a window that never changes
 //   - `mine`  one row, who opened the socket (`?caller=` of its URL)
 //   - `counted` a paged list, counted apart from reading it, and slower
+//   - `granted` one row, what the caller was last granted (command `grant`)
 //
-// POST /touch makes an arrival happen.
+// A connection holds four subscriptions at most, and the command `renew` renews
+// them. POST /touch makes an arrival happen.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -112,6 +115,31 @@ func (m mine) Read(_ context.Context, query any) (livewire.Window, error) {
 	return livewire.Window{Rows: []livewire.Row{{ID: query.(string), UpdatedAt: "v1"}}, Total: &total}, nil
 }
 
+// granted is what the caller may see, looked up when the query is read - SPEC
+// §3.5. Granted nothing at all, the query is refused.
+type granted struct {
+	feed   *feed
+	rights *sync.Map
+}
+
+func (g granted) ReadQuery(_ json.RawMessage, opening *http.Request) (any, error) {
+	right, known := g.rights.Load(opening.URL.Query().Get("caller"))
+	if !known {
+		return "nothing", nil
+	}
+	if right == "" {
+		return nil, errors.New("nothing is granted to you any more")
+	}
+	return right, nil
+}
+func (g granted) Key(query any) string  { return query.(string) }
+func (g granted) Wake() <-chan struct{} { return g.feed.wake() }
+
+func (g granted) Read(_ context.Context, query any) (livewire.Window, error) {
+	total := 1
+	return livewire.Window{Rows: []livewire.Row{{ID: query.(string), UpdatedAt: "v1"}}, Total: &total}, nil
+}
+
 // counted is `rows` over a longer list, paged, whose total takes its time -
 // SPEC §5.6.
 type counted struct{ feed *feed }
@@ -181,10 +209,14 @@ func main() {
 	registry.Register("still", still{feed: shared})
 	registry.RegisterWithContext("mine", mine{feed: shared})
 	registry.Register("counted", counted{feed: shared})
+	rights := &sync.Map{}
+	registry.RegisterWithContext("granted", granted{feed: shared, rights: rights})
 
 	server := livewire.NewServer(registry, livewire.Options{
 		Logger:  slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		Origins: []string{"*"},
+
+		MaxSubscriptionsPerConnection: 4,
 	})
 
 	// What a level 2 server must expose for the suite — SPEC §6.
@@ -194,6 +226,25 @@ func main() {
 	})
 	registry.Handle("announce", func(ctx context.Context, _ json.RawMessage) (any, error) {
 		server.Notify(ctx, "announcements", map[string]any{"said": "something happened"})
+		return nil, nil
+	})
+
+	registry.Handle("grant", func(_ context.Context, payload json.RawMessage) (any, error) {
+		var asked struct{ Caller, Right string }
+		if err := json.Unmarshal(payload, &asked); err != nil {
+			return nil, err
+		}
+		rights.Store(asked.Caller, asked.Right)
+		return nil, nil
+	})
+	registry.Handle("renew", func(ctx context.Context, payload json.RawMessage) (any, error) {
+		var asked struct{ Topic string }
+		_ = json.Unmarshal(payload, &asked)
+		if asked.Topic == "" {
+			server.Renew(ctx)
+		} else {
+			server.Renew(ctx, asked.Topic)
+		}
 		return nil, nil
 	})
 

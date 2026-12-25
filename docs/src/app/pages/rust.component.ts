@@ -93,6 +93,33 @@ import { CodeComponent } from '../code/code.component';
       <li><strong>A failed read publishes nothing.</strong> It is logged through <code>tracing</code>; the next wake tries again.</li>
     </ul>
 
+    <h3>Too many subscriptions on one connection</h3>
+
+    <app-code lang="rust" [code]="cap" />
+
+    <p>
+      One more is answered by an error under its id and opens nothing; the connection and its other
+      subscriptions go on. Moving an open one is not one more, and an unsubscribe frees a place. No limit
+      unless you set one. It is per connection, and a user has one per tab: count what one tab opens.
+    </p>
+
+    <h3>When what a caller may see has changed</h3>
+
+    <app-code lang="rust" [code]="renewal" />
+
+    <p>
+      Every open subscription, on every connection, is read again as if it had just been opened:
+      <code>read_query</code> is called again with the query the client sent and the request that opened the
+      socket, and the client gets a fresh snapshot. A query it now refuses closes that subscription, with
+      an error. Call it inside a Tokio runtime.
+    </p>
+
+    <div class="callout warn">
+      <strong>Look the rights up where the query is read, and put them in the query and its key.</strong> A
+      source that only looks them up while reading rows may be answered by a read already shared. Rights
+      carried by the token are as old as the connection: only a reconnection brings new ones.
+    </div>
+
     <h3>Commands and notifications</h3>
 
     <p>Level 2, and optional. A command is a closure registered by name.</p>
@@ -130,6 +157,11 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class RustComponent {
+  protected readonly cap = `Options::default().max_subscriptions_per_connection(20)`;
+
+  protected readonly renewal = `server.renew();                 // every topic
+server.renew_topic("messages"); // that one alone`;
+
   protected readonly deferred = `impl CountingSource for Queues {
     async fn read_rows(&self, q: &QueueQuery) -> Result<Window, Error> { … } // read, without counting
     fn count_key(&self, q: &QueueQuery) -> String { … }                      // key, without offset nor limit

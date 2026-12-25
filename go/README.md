@@ -141,6 +141,39 @@ counted (SPEC §5.6). One that does not ask is answered by `Read`, as before.
   snapshot, and its patches are computed against the rows it actually holds.
 - **Cleanup.** The last watcher leaves, the read stops and the entry is dropped.
 
+## Too many subscriptions on one connection
+
+```go
+livewire.Options{MaxSubscriptionsPerConnection: 20}
+```
+
+One more is answered by an error under its id and opens nothing; the connection
+and its other subscriptions go on (SPEC §3.4). Moving an open one is not one
+more, and an unsubscribe frees a place. No limit unless you set one. It is per
+connection, and a user has one per tab: count what one tab opens.
+
+## When what a caller may see has changed
+
+```go
+server.Renew(ctx)             // every topic
+server.Renew(ctx, "messages") // those alone
+```
+
+Every open subscription, on every connection, is read again as if it had just
+been opened: `ReadQuery` is called again with the query the client sent
+and the request that opened the socket, and the client gets a fresh snapshot
+(SPEC §3.5). Call it once the new rights can be read. It returns once
+every query was read again; `ctx` bounds that wait, not the work. Not from a
+`ReadQuery`.
+
+- **Look the rights up where the query is read, and put them in the query and its
+  key.** A source that only looks them up while reading rows may be answered by a
+  read already shared.
+- A query refused at a renewal closes that subscription, with an error. To empty a
+  list rather than close it, answer an empty window.
+- Rights carried by the token are as old as the connection: only a reconnection
+  brings new ones.
+
 ## Commands and notifications
 
 Level 2, and optional.

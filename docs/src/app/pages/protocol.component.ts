@@ -143,15 +143,33 @@ import { CodeComponent } from '../code/code.component';
       subscription.
     </div>
 
+    <h3>How many, and renewing</h3>
+
+    <p>
+      A server may cap the subscriptions open on one connection. One more is answered by an
+      <code>error</code> under its id and opens nothing; the others go on. An open id that moves is not one
+      more.
+    </p>
+
+    <p>
+      What a caller may see can change with no write to the rows. The application may then have the server
+      <em>renew</em> the open subscriptions: each query is read again, from the frame and the upgrade
+      request it came with, and the client gets a <code>snapshot</code> numbered 1 — or an
+      <code>error</code>, and that subscription alone is closed. Nothing on the wire is new, and a client
+      never asks for it. The upgrade request does not change: rights its token carries need a
+      reconnection.
+    </p>
+
     <h3>Sequence</h3>
 
     <p>
       <code>sequence</code> starts at 1 for each subscription and increments by one per frame sent under
-      that id. <code>error</code> frames do not consume a number.
+      that id. <code>error</code> frames do not consume a number, and a snapshot starts the count over
+      whenever it comes, asked for or not.
     </p>
 
     <p>
-      A client that receives anything other than the number it expects <em>resubscribes</em> rather than
+      A client that receives a patch with another number than it expects <em>resubscribes</em> rather than
       applying the frame. On one socket nothing is lost and nothing overtakes, so a gap means the two
       sides disagree about what was sent — and a list nobody can reproduce is worse than one that
       flickers.

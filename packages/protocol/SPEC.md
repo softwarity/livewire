@@ -77,7 +77,8 @@ The three shapes an `update` carries:
 
 On `subscribe` the server **MUST**:
 
-- answer `error` if no source answers `topic`, and open nothing;
+- answer `error` if no source answers `topic`, or if the source refuses the
+  query, and open nothing;
 - otherwise send a `snapshot` with `sequence: 1` as soon as the source has an
   answer, then `patch` frames for every subsequent change.
 
@@ -103,12 +104,58 @@ An `unsubscribe` for an unknown id **MUST** be ignored.
 
 When the socket closes, every subscription on it closes.
 
+### 3.4 How many
+
+A server **MAY** cap the subscriptions open at once on one connection; without a
+cap set by the application there is none. Every subscription keeps a read alive,
+and a client that loops would otherwise open as many as it likes.
+
+At the cap, a `subscribe` under an id that is not open **MUST** be answered by an
+`error` under that id, whose `reason` says so, and open nothing. The connection
+and its other subscriptions **MUST** be left as they are. A `subscribe` under an
+open id replaces it (§3.2) and is not one more; a subscription that closes, for
+whatever reason, frees its place.
+
+The cap is per connection, not per user, who has one connection per tab.
+
+### 3.5 Renewing
+
+What a caller may see can change while their lists are open, with no write to the
+rows themselves. A server **MAY** let the application renew the open
+subscriptions of every connection, or those of one topic. It is the
+application's to ask, never the client's, and nothing on the wire is new. For
+each of them the server:
+
+- **MUST** have the source read the query again, from the `subscribe` frame as it
+  was received and the upgrade request of its connection (§5.5), as if the frame
+  had just arrived;
+- **MUST** then replace the subscription as §3.2 does: the next frame under that
+  id is a `snapshot` with `sequence` 1, even if the window is the same;
+- **MUST**, if the source now refuses the query, answer an `error` under that id
+  and close that subscription, and no other.
+
+A subscription opened or moved while a renewal is under way **MUST NOT** be left
+on a query read before the renewal was asked for, and one closed meanwhile
+**MUST NOT** come back.
+
+A renewed subscription **MAY** be handed the window of a shared read (§5.4)
+rather than a new one. So whatever the source looks up to decide who sees what
+belongs in the query it makes, and in its key: a source that only looks it up
+while reading rows is not renewed by this.
+
+The upgrade request itself does not change. Rights it carries, the roles in a
+token for instance, are as old as the connection: a renewal reads the same ones
+again, and only a reconnection brings new ones.
+
 ## 4. Sequence
 
 `sequence` starts at 1 for each subscription and increments by one per frame
 sent under that id. `error` frames do not consume a number.
 
-A client that receives a `sequence` other than the one it expects **SHOULD**
+A `snapshot` starts the count over, whenever it comes: a client **MUST** take one
+it did not ask for (§3.5) as the list, and go on from its `sequence`.
+
+A client that receives a `patch` with another `sequence` than it expects **SHOULD**
 resubscribe under the same id rather than apply the frame. On one socket nothing
 is lost and nothing overtakes, so a gap means the two sides disagree about what
 was sent, and a list nobody can reproduce is worse than one that flickers.
@@ -208,6 +255,7 @@ To a client that asked, a frame without `total` says **not counted yet**, not
 "the list is as long as these rows". It **SHOULD** keep the length it had, and
 at least what the rows it holds prove.
 
+## 6. Commands and notifications
 
 Level 2. A server **MAY** implement neither, either, or both; a client **MUST**
 tolerate a server that implements neither. Everything in §1–§5 stands whether or
@@ -273,8 +321,10 @@ something happened that a reader should be told once.
 ## 8. Conformance
 
 Two suites, one specification. What an implementation may leave out is level 2:
-commands and notifications (§6), and the deferral of a total (§5.6). That a
-server which leaves it out still answers a client asking for it is level 1.
+commands and notifications (§6), the deferral of a total (§5.6), the cap on
+subscriptions (§3.4) and their renewal (§3.5). That a server which leaves out the
+deferral still answers a client asking for it is level 1, and so is a client
+taking a snapshot it did not ask for.
 
 `packages/mock/src/conformance.ts` holds the scenarios every **server** must
 pass. They are driven over an abstract wire, so the same list runs against the

@@ -176,6 +176,27 @@ export const CLIENT_SCENARIOS: ClientScenario[] = [
     },
   },
   {
+    /** What a server does when the application renews its subscriptions. */
+    name: 'takes a snapshot it did not ask for as the list, and goes on from it',
+    spec: '§4',
+    async run(consumer) {
+      consumer.open('rows');
+      await consumer.settle();
+      consumer.deliver({ id: 'ignored', type: 'snapshot', rows: rows(['a', 'v1'], ['b', 'v1']), sequence: 1 });
+      const changed = rows(['b', 'v2']);
+      consumer.deliver({ id: 'ignored', type: 'patch', upserted: changed, removed: [], order: ['a', 'b'], sequence: 2 });
+      await consumer.settle();
+
+      consumer.deliver({ id: 'ignored', type: 'snapshot', rows: rows(['c', 'v1']), sequence: 1 });
+      const arrived = rows(['d', 'v1']);
+      consumer.deliver({ id: 'ignored', type: 'patch', upserted: arrived, removed: [], order: ['c', 'd'], sequence: 2 });
+      await consumer.settle();
+
+      expect(ids(consumer), ['c', 'd'], 'the rows');
+      expect(consumer.resyncs(), 0, 'the times it asked again');
+    },
+  },
+  {
     name: 'applies a patch: upserted, removed, and the order given',
     spec: '§5.2',
     async run(consumer) {

@@ -91,6 +91,33 @@ import { CodeComponent } from '../code/code.component';
       <li><strong>A failed read publishes nothing.</strong> It is logged; the subscription stays open and the next wake tries again.</li>
     </ul>
 
+    <h3>Too many subscriptions on one connection</h3>
+
+    <app-code lang="go" [code]="cap" />
+
+    <p>
+      One more is answered by an error under its id and opens nothing; the connection and its other
+      subscriptions go on. Moving an open one is not one more, and an unsubscribe frees a place. No limit
+      unless you set one. It is per connection, and a user has one per tab: count what one tab opens.
+    </p>
+
+    <h3>When what a caller may see has changed</h3>
+
+    <app-code lang="go" [code]="renewal" />
+
+    <p>
+      Every open subscription, on every connection, is read again as if it had just been opened:
+      <code>ReadQuery</code> is called again with the query the client sent and the request that opened the
+      socket, and the client gets a fresh snapshot. A query it now refuses closes that subscription, with
+      an error. <code>ctx</code> bounds the wait, not the work.
+    </p>
+
+    <div class="callout warn">
+      <strong>Look the rights up where the query is read, and put them in the query and its key.</strong> A
+      source that only looks them up while reading rows may be answered by a read already shared. Rights
+      carried by the token are as old as the connection: only a reconnection brings new ones.
+    </div>
+
     <h3>Commands and notifications</h3>
 
     <p>Level 2, and optional. Registration is explicit, as it is for a source.</p>
@@ -127,6 +154,11 @@ import { CodeComponent } from '../code/code.component';
   `,
 })
 export class GoComponent {
+  protected readonly cap = `livewire.Options{MaxSubscriptionsPerConnection: 20}`;
+
+  protected readonly renewal = `server.Renew(ctx)             // every topic
+server.Renew(ctx, "messages") // those alone`;
+
   protected readonly deferred = `func (s *MessagesSource) ReadRows(ctx context.Context, q any) (livewire.Window, error) { … } // Read, without counting
 func (s *MessagesSource) CountKey(q any) string { return q.(query).search }                  // Key, without offset nor limit
 func (s *MessagesSource) Count(ctx context.Context, q any) (int, error) { … }                // ctx ends when nobody waits any more

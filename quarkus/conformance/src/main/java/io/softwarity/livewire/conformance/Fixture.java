@@ -2,6 +2,8 @@ package io.softwarity.livewire.conformance;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.enterprise.context.ApplicationScoped;
@@ -17,6 +19,7 @@ import io.softwarity.livewire.LiveCommand;
 import io.softwarity.livewire.LiveCommands;
 import io.softwarity.livewire.LiveTopic;
 import io.softwarity.livewire.Livewire;
+import io.softwarity.livewire.LivewireRefusal;
 import io.softwarity.livewire.Queries;
 import io.softwarity.livewire.Row;
 import io.softwarity.livewire.Source;
@@ -33,7 +36,10 @@ import io.vertx.ext.web.RoutingContext;
  * <li>{@code still}: a window that never changes;</li>
  * <li>{@code mine}: one row, who opened the socket ({@code ?caller=} of its URL);</li>
  * <li>{@code counted}: a paged list, counted apart from reading it, and slower;</li>
+ * <li>{@code granted}: one row, what the caller was last granted;</li>
  * <li>commands {@code touch} (an arrival) and {@code announce} (a notification);</li>
+ * <li>commands {@code grant} (what {@code granted} answers) and {@code renew};</li>
+ * <li>four subscriptions at most on one connection (application.properties);</li>
  * <li>{@code POST /touch}: an arrival, outside the socket.</li>
  * </ul>
  */
@@ -166,6 +172,57 @@ public class Fixture {
         }
     }
 
+    /** What each caller was granted. Through methods only, as {@link Feed}. */
+    @ApplicationScoped
+    public static class Rights {
+
+        private final Map<String, String> granted = new ConcurrentHashMap<>();
+
+        void grant(String caller, String right) {
+            granted.put(caller, right);
+        }
+
+        String of(String caller) {
+            return caller == null ? "nothing" : granted.getOrDefault(caller, "nothing");
+        }
+    }
+
+    /** What the caller may see, looked up when the query is read — SPEC §3.5. */
+    @LiveTopic("granted")
+    @ApplicationScoped
+    public static class Granted implements SourceWithContext<String> {
+
+        @Inject
+        Feed feed;
+
+        @Inject
+        Rights rights;
+
+        @Override
+        public String readQuery(JsonNode raw, RoutingContext opening) {
+            String right = rights.of(opening.request().getParam("caller"));
+            if (right.isEmpty()) {
+                throw new LivewireRefusal("nothing is granted to you any more");
+            }
+            return right;
+        }
+
+        @Override
+        public String key(String right) {
+            return right;
+        }
+
+        @Override
+        public Multi<?> wake() {
+            return feed.changes();
+        }
+
+        @Override
+        public Window read(String right) {
+            return Window.page(List.of(Row.of(right, "v1")), 1);
+        }
+    }
+
     public record Page(String list, int offset, int limit) {
     }
 
@@ -234,6 +291,9 @@ public class Fixture {
         Feed feed;
 
         @Inject
+        Rights rights;
+
+        @Inject
         Livewire livewire;
 
         @LiveCommand("touch")
@@ -243,7 +303,17 @@ public class Fixture {
 
         @LiveCommand("announce")
         public void announce() {
-            livewire.notify("announcements", java.util.Map.of("said", "something happened"));
+            livewire.notify("announcements", Map.of("said", "something happened"));
+        }
+
+        @LiveCommand("grant")
+        public void grant(JsonNode payload) {
+            rights.grant(payload.path("caller").asText(), payload.path("right").asText());
+        }
+
+        @LiveCommand("renew")
+        public void renew(JsonNode payload) {
+            livewire.renew(payload == null ? null : payload.path("topic").asText(null));
         }
     }
 }

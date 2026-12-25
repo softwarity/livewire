@@ -319,6 +319,30 @@ per frame, write what `outbox.next()` gives, and drop the connection when the
 socket closes. `Options::default().authorize(|opening| …)` refuses with
 `Err(reason)`: the outbox then holds the error frame, then a close with 1008.
 
+## 3c. Too many subscriptions, and rights that change (every server, level 2)
+
+| | Cap on one connection (0 or absent: none) | Read every open subscription again |
+|---|---|---|
+| NestJS | `forRoot({ maxSubscriptionsPerConnection: 20 })` | `LivewireNotifier.renew(topic?)` |
+| Go | `Options{MaxSubscriptionsPerConnection: 20}` | `server.Renew(ctx, topics...)` |
+| Quarkus | `livewire.max-subscriptions-per-connection=20` | `livewire.renew()`, `livewire.renew(topic)` |
+| Rust | `Options::default().max_subscriptions_per_connection(20)` | `server.renew()`, `server.renew_topic(topic)` |
+| In memory | `new MockServer({ maxSubscriptionsPerConnection: 20 })` | `server.renew(topic?)` |
+
+One subscribe beyond the cap is answered by an error under its id; the others go
+on. It is per connection, so per tab: count what one tab opens.
+
+Renew when **what a caller may see** changed, not when rows did (that is `wake`).
+`readQuery` is called again with the same query and the same upgrade request, and
+the client gets a fresh snapshot: nothing to write on its side. Three rules:
+
+- Look the rights up in `readQuery`, and put them in the query **and in its key**.
+  Looked up in `read` only, a shared read may answer with the old ones.
+- Refusing in `readQuery` closes the subscription with an error, and the Angular
+  client keeps the rows it had on screen. To empty the list, answer an empty
+  window instead.
+- Roles in the token are as old as the connection: they need a reconnection.
+
 ## 4. Client — Angular
 
 Zoneless, signal-based, Angular 19+. The CDK is a peer dependency. (19 and not 18: the data source writes signals when a frame lands, and 18 refuses a signal write from inside an `effect` — which is where a screen calls `reset` from.)
@@ -494,7 +518,7 @@ rows.unshift(newRow);
 server.touched('messages');   // what a write announces
 ```
 
-`new MockServer({ authorize, refusal, onTraffic })` — `onTraffic(direction, frame)`
+`new MockServer({ authorize, refusal, maxSubscriptionsPerConnection, onTraffic })` — `onTraffic(direction, frame)`
 reports every frame both ways, which is how you show or assert the protocol.
 
 Running the conformance suite against your own server:
@@ -512,8 +536,8 @@ for (const scenario of SCENARIOS) {
 ```
 
 A conforming server exposes `rows` (a new row arrives at the **top**), `still`
-(never changes), `mine` (who opened the socket) and `counted` (paged, its total
-counted apart). The comment on `SCENARIOS` is the exact list.
+(never changes), `mine` (who opened the socket), `counted` (paged, its total
+counted apart) and `granted` (what the caller was last granted). The comment on `SCENARIOS` is the exact list.
 
 ### Writing a client
 
@@ -666,6 +690,8 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | The screen goes empty above a certain window size | A proxy dropped an over-sized frame | Lower the window (section 4.4) |
 | Everything repaints on every write | The window is genuinely changing — or `signatureOf` is being bypassed | Compare `total`/`pivot` too; do not diff windows by hand |
 | A late subscriber sees a patch it cannot place | A patch was broadcast rather than computed per subscriber | Rule 6.2 |
+| `error` frame saying "Too many subscriptions" | The cap (3c) is under what one tab opens, or windows are opened and never closed | Count what the UI opens; close what it leaves |
+| Rights changed, the open lists did not | Nothing asked for a renewal, or the rights are not in the source's key | Section 3c |
 
 ## 9. API reference
 
@@ -673,7 +699,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 
 | | |
 |---|---|
-| `LivewireModule.forRoot({ path, authorize?, refusal? })` | The gateway. Once. |
+| `LivewireModule.forRoot({ path, authorize?, refusal?, maxSubscriptionsPerConnection? })` | The gateway. Once. |
 | `@LiveTopic(topic)` | Marks a provider as a source. Found by `DiscoveryService`. |
 | `PagedSource<Filters>` | `readFilters`, `keyOfFilters`, `readPage`, `wake`; `pageSize = 50`; optional `rowsOfPage` + `countOfFilters` |
 | `SingleWindowSource` | `read`, `wake` |
@@ -684,6 +710,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | `LivewireRegistry.register(topic, source)` | Hand registration, for tests |
 | `@LiveCommand(name)` | Marks a **method** as a command — level 2 |
 | `LivewireNotifier.notify(topic, payload?)` | Tells every socket that something happened |
+| `LivewireNotifier.renew(topic?)` | Reads every open subscription again, or a topic's |
 
 ### `@softwarity/livewire` (Angular)
 
@@ -702,7 +729,7 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 | | |
 |---|---|
 | `NewRegistry(coalesce)` / `Register(topic, source)` | |
-| `NewServer(registry, Options{Authorize, Refusal, Origins, Logger})` | an `http.Handler`; `Notify(ctx, topic, payload)` on it |
+| `NewServer(registry, Options{Authorize, Refusal, Origins, MaxSubscriptionsPerConnection, Logger})` | an `http.Handler`; `Notify(ctx, topic, payload)` and `Renew(ctx, topics...)` on it |
 | `Registry.Handle(name, Command)` | A command — level 2 |
 | `Source` | `ReadQuery(json.RawMessage) (any, error)`, `Key(any) string`, `Wake() <-chan struct{}`, `Read(ctx, any) (Window, error)` |
 | `WakerWithContext` | Optional, beside `Wake`: `WakeContext(ctx) <-chan struct{}`, called once per read (one per distinct key) instead of `Wake`; one channel per call, all of them sent on, each forgotten when its `ctx` ends |
@@ -716,7 +743,8 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 |---|---|
 | `Registry::new()` / `with_coalesce(d)`, `.register(topic, source)` | |
 | `.handle(name, \|payload, opening\| async { Ok(Some(json)) })` | A command — level 2 |
-| `Server::new(registry, Options::default().authorize(…))` | `.open(opening)` → `(Connection, Outbox)`; `.notify(topic, Some(payload))` |
+| `Server::new(registry, Options::default().authorize(…))` | `.open(opening)` → `(Connection, Outbox)`; `.notify(topic, Some(payload))`; `.renew()`, `.renew_topic(topic)` |
+| `Options::max_subscriptions_per_connection(n)` | The cap on one connection |
 | `serve(&server, opening, incoming, outgoing)` / `TextSink` | Any transport carrying text frames |
 | `livewire::axum::route(server)` | Feature `axum` |
 | `Source` | `read_query(&Value, &Opening)`, `key(&Q)`, `wake(&Q) -> Wake`, `async read(&Q) -> Result<Window, Error>` |
@@ -730,8 +758,8 @@ sequence restarts — it reads as a gap, resyncs, and nothing publishes meanwhil
 
 | | |
 |---|---|
-| `new MockServer({ authorize?, refusal?, onTraffic? })` | |
-| `.register(topic, { readQuery?, windowFor, countFor?, countKey? })`, `.connect()`, `.touched(topic?)` | |
+| `new MockServer({ authorize?, refusal?, maxSubscriptionsPerConnection?, onTraffic? })` | |
+| `.register(topic, { readQuery?, windowFor, countFor?, countKey? })`, `.connect()`, `.touched(topic?)`, `.renew(topic?)` | |
 | `SCENARIOS` / `scenariosFor(level)`, `Conversation`, `Wire` | The server suite |
 | `CLIENT_SCENARIOS` / `clientScenariosFor(level)`, `Consumer` | The client suite |
 | `.handle(name, command)`, `.notify(topic, payload?)` | Level 2, in memory |

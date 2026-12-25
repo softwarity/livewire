@@ -79,8 +79,8 @@ interface Scenario {
     <p>Each names the clause it defends. A rule with no scenario is a rule that will be broken quietly.</p>
 
     <div class="callout">
-      Some are <strong>level 2</strong> — a deferred total, commands, notifications — which a server may
-      not implement at all. <code>scenariosFor(1)</code> leaves them out, <code>scenariosFor(2)</code> asks
+      Some are <strong>level 2</strong> — a deferred total, a cap on subscriptions, their renewal,
+      commands, notifications — which a server may not implement at all. <code>scenariosFor(1)</code> leaves them out, <code>scenariosFor(2)</code> asks
       for them: saying which level a fixture claims is what keeps a skipped scenario from looking like a
       passing one.
     </div>
@@ -144,11 +144,12 @@ interface Scenario {
     <app-code lang="ts" [code]="harness" />
 
     <div class="callout">
-      A conforming server exposes four topics for the suite to drive: <code>rows</code>, where a new row
+      A conforming server exposes five topics for the suite to drive: <code>rows</code>, where a new row
       arrives at the <em>top</em>, <code>still</code>, which never changes, <code>mine</code>, one row
-      naming who opened the socket (<code>?caller=</code> of its URL), and <code>counted</code>, a paged
-      list whose total is counted apart. Between them they cover arrival, movement, silence, who is
-      asking, and a total that comes later.
+      naming who opened the socket (<code>?caller=</code> of its URL), <code>counted</code>, a paged list
+      whose total is counted apart, and <code>granted</code>, one row naming what the caller was last
+      granted. It allows four subscriptions on a connection. Between them they cover arrival, movement,
+      silence, who is asking, a total that comes later, and rights that change.
     </div>
 
     <h3>What it caught</h3>
@@ -222,6 +223,7 @@ cd rust && cargo test --all-features`;
     { spec: '§2.1', name: 'opens with one subscribe naming the topic and the query' },
     { spec: '§1', name: 'ends up subscribed even when it asked before the socket was open' },
     { spec: '§5', name: 'takes a snapshot as the list, with its total and its pivot' },
+    { spec: '§4', name: 'takes a snapshot it did not ask for as the list, and goes on from it' },
     { spec: '§5.2', name: 'applies a patch: upserted, removed, and the order given' },
     { spec: '§5.2', name: 'reorders from ids alone, without being sent the rows again' },
     { spec: '§4', name: 'asks again rather than apply a frame out of sequence' },
@@ -253,6 +255,7 @@ cd rust && cargo test --all-features`;
     { spec: '§2.1', name: 'a subscribe with no id is ignored' },
     { spec: '§2', name: 'an unreadable frame is ignored, and the connection stays up' },
     { spec: '§3.2', name: 'resubscribing under an open id replaces it and restarts the sequence' },
+    { spec: '§3.2, §3.3', name: 'a subscription replaced or closed while its frames go out leaves the connection up' },
     { spec: '§3.3', name: 'unsubscribing stops the frames' },
     { spec: '§3.3', name: 'unsubscribing an unknown id is ignored' },
     { spec: '§3.3', name: 'unsubscribing one subscription leaves the others alone' },
@@ -267,6 +270,14 @@ cd rust && cargo test --all-features`;
     { spec: '§5.6', name: 'a change is followed by the new total — level 2' },
     { spec: '§5.6', name: 'closing before the total is counted leaves nothing to send — level 2' },
     { spec: '§5.6', name: 'replacing before the total is counted sends only the new one — level 2' },
+    { spec: '§3.4', name: 'a subscribe beyond the cap answers an error, and leaves the others alone — level 2' },
+    { spec: '§3.4', name: 'an unsubscribe frees a place under the cap — level 2' },
+    { spec: '§3.4', name: 'resubscribing an open id at the cap replaces it — level 2' },
+    { spec: '§3.5', name: 'a renewal sends a snapshot numbered one, and the patches go on from it — level 2' },
+    { spec: '§3.5', name: 'a renewal asks the same question again, as it was subscribed — level 2' },
+    { spec: '§3.5', name: 'a renewal has the source ask again what the caller may see, on every connection — level 2' },
+    { spec: '§3.5', name: 'a query refused at a renewal closes that subscription alone — level 2' },
+    { spec: '§3.5', name: 'renewing one topic leaves the others alone — level 2' },
     { spec: '§6.1', name: 'answers a command with exactly one ack, carrying its id — level 2' },
     { spec: '§6.1', name: 'answers a command it does not know with ok:false and a reason — level 2' },
     { spec: '§6.1', name: 'a command that changes the data reaches an open window the ordinary way — level 2' },

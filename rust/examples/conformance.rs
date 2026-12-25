@@ -3,7 +3,7 @@
 //! (`packages/mock/test/rust-server.spec.ts`) can drive this implementation
 //! over a real socket.
 //!
-//! A test fixture, not an example to copy: four sources, two commands, one
+//! A test fixture, not an example to copy: five sources, four commands, one
 //! way to make the data change, and nothing else.
 //!
 //! ```text
@@ -16,12 +16,15 @@
 //! - `still` a window that never changes
 //! - `mine`  one row, who opened the socket (`?caller=` of its URL)
 //! - `counted` a paged list, counted apart from reading it, and slower
+//! - `granted` one row, what the caller was last granted (command `grant`)
 //!
-//! Commands `touch` and `announce`, and `POST /touch`, which makes an arrival
+//! A connection holds four subscriptions at most, and the command `renew`
+//! renews them. Commands `touch` and `announce`, and `POST /touch`, which makes an arrival
 //! happen.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -126,6 +129,39 @@ impl Source for Mine {
     }
 }
 
+/// What each caller was granted.
+type Rights = Arc<Mutex<HashMap<String, String>>>;
+
+/// What the caller may see, looked up when the query is read — SPEC §3.5.
+/// Granted nothing at all, the query is refused.
+struct Granted(Feed, Rights);
+
+impl Source for Granted {
+    type Query = String;
+
+    fn read_query(&self, _raw: &Value, opening: &Opening) -> Result<String, String> {
+        let caller = opening.query_param("caller").unwrap_or_default();
+        let rights = self.1.lock().expect("nothing panics holding it");
+        match rights.get(&caller).map(String::as_str) {
+            None => Ok("nothing".to_owned()),
+            Some("") => Err("nothing is granted to you any more".to_owned()),
+            Some(right) => Ok(right.to_owned()),
+        }
+    }
+
+    fn key(&self, right: &String) -> String {
+        right.clone()
+    }
+
+    fn wake(&self, _right: &String) -> Wake {
+        self.0.changes.wake()
+    }
+
+    async fn read(&self, right: &String) -> Result<Window, Error> {
+        Ok(Window::new(vec![Row::new(right.clone(), "v1")]).total(1))
+    }
+}
+
 /// `rows` over a longer list, paged, whose total takes its time — SPEC §5.6.
 struct Counted(Feed);
 
@@ -199,7 +235,10 @@ async fn main() {
     registry.register("still", Still(feed.clone()));
     registry.register("mine", Mine(feed.clone()));
     registry.register_counting("counted", Counted(feed.clone()));
-    let server = Server::new(registry, Options::default());
+    let rights = Rights::default();
+    registry.register("granted", Granted(feed.clone(), Arc::clone(&rights)));
+    let options = Options::default().max_subscriptions_per_connection(4);
+    let server = Server::new(registry, options);
 
     // What a level 2 server must expose for the suite — SPEC §6.
     let touched = feed.clone();
@@ -214,6 +253,27 @@ async fn main() {
         .registry()
         .handle("announce", move |_payload, _opening| {
             notifier.notify("announcements", Some(json!({"said": "something happened"})));
+            async { Ok(None) }
+        });
+
+    server
+        .registry()
+        .handle("grant", move |payload: Value, _opening| {
+            let text = |field: &str| payload[field].as_str().unwrap_or_default().to_owned();
+            rights
+                .lock()
+                .expect("nothing panics holding it")
+                .insert(text("caller"), text("right"));
+            async { Ok(None) }
+        });
+    let renewed = server.clone();
+    server
+        .registry()
+        .handle("renew", move |payload: Value, _opening| {
+            match payload["topic"].as_str() {
+                Some(topic) => renewed.renew_topic(topic),
+                None => renewed.renew(),
+            }
             async { Ok(None) }
         });
 

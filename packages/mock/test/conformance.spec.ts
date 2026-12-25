@@ -15,8 +15,9 @@ describe('conformance: the in-memory server', () => {
   /** The two sources SCENARIOS expects, and nothing else. */
   function serverOf(): { server: MockServer; add: () => void } {
     let arrivals = 0;
+    const rights = new Map<string, string>();
 
-    const server = new MockServer()
+    const server = new MockServer({ maxSubscriptionsPerConnection: 4 })
       .register('rows', {
         windowFor: (): LiveWindow => ({
           // Newest first, so an arrival pushes the others down without
@@ -56,6 +57,17 @@ describe('conformance: the in-memory server', () => {
       .register('mine', {
         readQuery: (_raw, opening) => (opening as { caller?: string } | undefined)?.caller ?? 'anonymous',
         windowFor: (caller: string): LiveWindow => ({ rows: [{ id: caller, updatedAt: 'v1' }], total: 1 }),
+      })
+      // What the caller may see, looked up when the query is read - SPEC §3.5.
+      .register('granted', {
+        readQuery: (_raw, opening) => {
+          const right = rights.get((opening as { caller?: string } | undefined)?.caller ?? 'anonymous') ?? 'nothing';
+          if (right === '') {
+            throw new Error('nothing is granted to you any more');
+          }
+          return right;
+        },
+        windowFor: (right: string): LiveWindow => ({ rows: [{ id: right, updatedAt: 'v1' }], total: 1 }),
       });
 
     // What a level 2 server must expose for the suite: something to do, and
@@ -67,6 +79,11 @@ describe('conformance: the in-memory server', () => {
     server.handle('announce', () => {
       server.notify('announcements', { said: 'something happened' });
     });
+    server.handle('grant', (payload) => {
+      const { caller, right } = payload as { caller: string; right: string };
+      rights.set(caller, right);
+    });
+    server.handle('renew', (payload) => server.renew((payload as { topic?: string } | undefined)?.topic));
 
     return {
       server,
@@ -197,6 +214,87 @@ describe('the in-memory server, deferring a total', () => {
     server.touched('rows');
     ask('b', {});
     expect(counts).toHaveLength(2);
+  });
+});
+
+describe('the in-memory server, capped and renewed', () => {
+  type Frame = { id: string; type: string; sequence?: number; reason?: string };
+
+  function clientOf(server: MockServer, opening?: string): { frames: Frame[]; send: (event: string, data: object) => void } {
+    const frames: Frame[] = [];
+    const socket = server.connect(opening);
+    socket.onmessage = (frame) => frames.push(JSON.parse(frame).data);
+    return { frames, send: (event, data) => socket.send(JSON.stringify({ event, data })) };
+  }
+
+  const rows = { windowFor: (): LiveWindow => ({ rows: [{ id: 'a', updatedAt: 'v1' }] }) };
+
+  it('sets no limit unless told to', async () => {
+    for (const options of [{}, { maxSubscriptionsPerConnection: 0 }]) {
+      const { frames, send } = clientOf(new MockServer(options).register('rows', rows));
+      await Promise.resolve();
+      for (let index = 0; index < 50; index++) {
+        send('subscribe', { id: `s-${index}`, topic: 'rows' });
+      }
+      expect(frames.filter((frame) => frame.type === 'snapshot')).toHaveLength(50);
+    }
+  });
+
+  it('counts a connection for itself', async () => {
+    const server = new MockServer({ maxSubscriptionsPerConnection: 1 }).register('rows', rows);
+    const one = clientOf(server);
+    const other = clientOf(server);
+    await Promise.resolve();
+    one.send('subscribe', { id: 'a', topic: 'rows' });
+    other.send('subscribe', { id: 'a', topic: 'rows' });
+    one.send('subscribe', { id: 'b', topic: 'rows' });
+
+    expect(other.frames.map((frame) => frame.type)).toEqual(['snapshot']);
+    expect(one.frames[1]).toEqual({
+      id: 'b',
+      type: 'error',
+      reason: 'Too many subscriptions on this connection: 1 at most',
+    });
+  });
+
+  it('answers an error for a query the source refuses, and leaves what was open', async () => {
+    const server = new MockServer().register('rows', {
+      ...rows,
+      readQuery: (raw) => {
+        if (raw === 'bad') {
+          throw new Error('not that');
+        }
+        return raw;
+      },
+    });
+    const { frames, send } = clientOf(server);
+    await Promise.resolve();
+    send('subscribe', { id: 'a', topic: 'rows' });
+    send('subscribe', { id: 'a', topic: 'rows', query: 'bad' });
+    server.renew();
+
+    expect(frames.map((frame) => frame.reason ?? frame.type)).toEqual(['snapshot', 'not that', 'snapshot']);
+  });
+
+  it('gives back the place of a subscription refused at a renewal', async () => {
+    let allowed = true;
+    const server = new MockServer({ maxSubscriptionsPerConnection: 1 }).register('rows', rows).register('mine', {
+      ...rows,
+      readQuery: () => {
+        if (!allowed) {
+          throw new Error('not any more');
+        }
+        return null;
+      },
+    });
+    const { frames, send } = clientOf(server);
+    await Promise.resolve();
+    send('subscribe', { id: 'm', topic: 'mine' });
+    allowed = false;
+    server.renew();
+    send('subscribe', { id: 'r', topic: 'rows' });
+
+    expect(frames.map((frame) => `${frame.id} ${frame.type}`)).toEqual(['m snapshot', 'm error', 'r snapshot']);
   });
 });
 

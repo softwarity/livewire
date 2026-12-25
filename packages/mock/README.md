@@ -15,6 +15,10 @@ server.touched();                  // what a write announces on a real server
 A source with `countFor(query)`, a number or a promise of one, sends its rows
 before its total to a client that asks `deferTotal` (SPEC §5.6).
 
+`new MockServer({ maxSubscriptionsPerConnection: 20 })` refuses one more on a
+connection (SPEC §3.4), and `server.renew(topic?)` reads the open subscriptions
+again, `readQuery` included, as when a caller's rights changed (SPEC §3.5).
+
 Three uses, and the third is the one that pays:
 
 1. **A demo that works offline**, instantly, and lets a page provoke what a real
@@ -41,10 +45,11 @@ for (const scenario of SCENARIOS) {
 }
 ```
 
-A conforming server exposes four sources for it: `rows` — a list whose newest row
+A conforming server exposes five sources for it: `rows` — a list whose newest row
 arrives at the top —, `still`, a window that never changes whatever happens,
-`mine`, one row naming who opened the socket, and `counted`, a paged list whose
-total is counted apart. `SCENARIOS`'s own comment says exactly what each holds.
+`mine`, one row naming who opened the socket, `counted`, a paged list whose
+total is counted apart, and `granted`, one row naming what the caller was last
+granted. It allows four subscriptions on a connection. `SCENARIOS`'s own comment says exactly what each holds.
 
 Two implementations of one protocol diverge within months, not through
 carelessness but through the cases nobody wrote down. This is that list, and all

@@ -2,6 +2,17 @@
 
 ## NEXT RELEASE
 
+### Features
+
+- **A cap on the subscriptions of one connection** (SPEC §3.4), unlimited unless set. One more is answered by an error under its id and opens nothing; the connection and its other subscriptions go on. Moving an open one is not one more, an unsubscribe frees a place. Go `Options.MaxSubscriptionsPerConnection`, NestJS and in-memory `maxSubscriptionsPerConnection`, Quarkus `livewire.max-subscriptions-per-connection`, Rust `Options::max_subscriptions_per_connection`.
+- **Renewing the open subscriptions** (SPEC §3.5), for when what a caller may see has changed. The source reads each query again, with the request that opened the socket, and the client gets a fresh snapshot, with nothing to change on its side. A query now refused closes that subscription alone, with an error. Go `Server.Renew(ctx, topics...)`, NestJS `LivewireNotifier.renew(topic?)`, Quarkus `Livewire.renew()` and `renew(topic)`, Rust `Server::renew` and `renew_topic`, in-memory `renew(topic?)`. The rights a source looks up belong in its query and its key; those a token carries still need a reconnection.
+- **Conformance**: eight more server scenarios and one more client one. A server's fixture exposes a fifth source, `granted`, the commands `grant` and `renew`, and allows four subscriptions on a connection.
+
+### Fixes
+
+- **NestJS and in-memory: a query the source refuses is answered by an error under its id** (SPEC §3.1), and what was open under that id stays, as on the other servers. NestJS closed the previous subscription and told the client nothing; the in-memory server threw at whoever sent the frame.
+- **NestJS: a list whose read fails is told so**, by an error under its id, and closed. It used to stop without a word.
+
 ---
 
 ## 0.9.1

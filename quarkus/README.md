@@ -20,6 +20,7 @@ and CDI to find the sources, both of which a Quarkus application already has
 ```properties
 livewire.path=/live          # where the socket is opened, under quarkus.http.root-path (default /livewire)
 livewire.coalesce=300ms      # how long a burst of changes gathers before a read
+livewire.max-subscriptions-per-connection=20   # one more is refused (default 0, no limit)
 ```
 
 The sources are the beans annotated `@LiveTopic`. Who may open the socket is a
@@ -137,6 +138,41 @@ counted (SPEC §5.6). One that does not ask is answered by `read`, as before.
   and its patches are computed against the rows it actually holds.
 - **Cleanup.** The last watcher leaves, the wake is cancelled and the entry dropped.
 - **A failed read publishes nothing.** It is logged; the next wake tries again.
+
+## Too many subscriptions on one connection
+
+```properties
+livewire.max-subscriptions-per-connection=20
+```
+
+One more is answered by an error under its id and opens nothing; the connection
+and its other subscriptions go on (SPEC §3.4). Moving an open one is not one
+more, and an unsubscribe frees a place. No limit unless you set one. It is per
+connection, and a user has one per tab: count what one tab opens.
+
+## When what a caller may see has changed
+
+```java
+@Inject Livewire livewire;
+
+livewire.renew();           // every topic
+livewire.renew("messages"); // that one alone
+```
+
+Every open subscription, on every connection, is read again as if it had just
+been opened: `readQuery` is called again with the query the client sent
+and the request that opened the socket, and the client gets a fresh snapshot
+(SPEC §3.5). Call it once the new rights can be read. It returns at
+once: each connection is renewed on its own event loop, where `readQuery` must
+not block, as for a subscribe.
+
+- **Look the rights up where the query is read, and put them in the query and its
+  key.** A source that only looks them up while reading rows may be answered by a
+  read already shared.
+- A query refused at a renewal closes that subscription, with an error. To empty a
+  list rather than close it, answer an empty window.
+- Rights carried by the token are as old as the connection: only a reconnection
+  brings new ones.
 
 ## Commands and notifications
 

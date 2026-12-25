@@ -49,9 +49,10 @@ export interface Scenario {
   /**
    * Which level of the specification this belongs to.
    *
-   * Absent or 1: every server must pass it. 2: commands, notifications and the
-   * deferral of a total, which a server may not implement at all - a harness
-   * skips them unless the server says it has them.
+   * Absent or 1: every server must pass it. 2: commands, notifications, the
+   * deferral of a total, the cap on subscriptions and their renewal, which a
+   * server may not implement at all - a harness skips them unless the server
+   * says it has them.
    */
   level?: 1 | 2;
   /** The rule of SPEC.md this checks, for a failure that says what broke. */
@@ -63,9 +64,9 @@ export interface Scenario {
 /**
  * The scenarios a server claiming that level of the specification must pass.
  *
- * Level 2 - commands, notifications, a deferred total - is optional, so a server
- * that does not have it is not failing anything. Saying which level a fixture claims is how
- * that stays honest: a suite that quietly skipped them would look the same as
+ * Level 2 - commands, notifications, a deferred total, a cap, a renewal - is
+ * optional, so a server that does not have it is not failing anything. Saying
+ * which level a fixture claims is how that stays honest: a suite that quietly skipped them would look the same as
  * one that passed.
  */
 export function scenariosFor(level: 1 | 2): Scenario[] {
@@ -225,6 +226,35 @@ function page(list: string, offset: number): { list: string; offset: number; lim
   return { list, offset, limit: 2 };
 }
 
+/** How many subscriptions a conforming fixture allows on one connection. */
+const CAP = 4;
+
+/** Opens as many subscriptions as the connection may hold: `s-1` to `s-4`. */
+async function fill(wire: Conversation): Promise<void> {
+  for (let index = 1; index <= CAP; index++) {
+    wire.subscribe(`s-${index}`, 'rows');
+    const frame = await wire.next(`the snapshot of s-${index}`);
+    expect(frame.type === 'snapshot', `subscription ${index} of ${CAP} was answered ${JSON.stringify(frame)}`);
+  }
+}
+
+/** Has the fixture do something, and fails if it would not. */
+async function done(wire: Conversation, id: string, name: string, payload?: unknown): Promise<void> {
+  wire.command(id, name, payload);
+  const ack = await wire.ack(id);
+  expect(ack.ok, `the fixture refused '${name}': ${JSON.stringify(ack)}`);
+}
+
+function idsOf(frame: UpdateFrame): string {
+  return frame.type === 'snapshot' ? frame.rows.map((row) => row.id).join() : `a frame ${frame.type}`;
+}
+
+/** That this is the first frame of a subscription, for that id. */
+function expectSnapshot(frame: UpdateFrame, id: string): void {
+  expect(frame.type === 'snapshot' && frame.id === id, `expected a snapshot for '${id}', got ${JSON.stringify(frame)}`);
+  expect('sequence' in frame && frame.sequence === 1, `the sequence did not restart at 1: ${JSON.stringify(frame)}`);
+}
+
 function totalOf(frame: UpdateFrame): number | undefined {
   return frame.type === 'error' ? undefined : frame.total;
 }
@@ -255,6 +285,14 @@ function totalOf(frame: UpdateFrame): number | undefined {
  * - a command `touch`, which does what `touch()` does and succeeds.
  * - a command `announce`, which succeeds and sends one notification on the
  *   topic `announcements`.
+ * - at most four subscriptions on one connection.
+ * - `granted` — one row whose id is what the caller who opened the socket was
+ *   last granted, `nothing` until then. It is looked up when the query is read,
+ *   and is part of the key; `''` makes the source refuse the query.
+ * - a command `grant`, `{ caller, right }`, which changes that and nothing else:
+ *   no source is woken, nothing is renewed.
+ * - a command `renew`, `{ topic? }`, which renews every open subscription of
+ *   every connection, or those of that topic.
  */
 export const SCENARIOS: Scenario[] = [
   {
@@ -489,8 +527,9 @@ export const SCENARIOS: Scenario[] = [
     },
   },
 
-  // ── Level 2: the deferral of a total (SPEC §5.6), commands and notifications
-  // (SPEC §6). A server may implement none of them.
+  // ── Level 2: the deferral of a total (SPEC §5.6), the cap on subscriptions
+  // (SPEC §3.4), their renewal (SPEC §3.5), commands and notifications (SPEC
+  // §6). A server may implement none of them.
   {
     name: 'a deferred total follows the rows, in a patch that changes nothing else',
     spec: '§5.6',
@@ -594,6 +633,167 @@ export const SCENARIOS: Scenario[] = [
       const patch = await wire.next('its total');
       expect(patch.type === 'patch' && patch.sequence === 2, 'the total was not the second frame');
       expect(totalOf(patch) !== undefined, 'the second frame carried no total');
+      await wire.silence();
+    },
+  },
+  {
+    name: 'a subscribe beyond the cap answers an error, and leaves the others alone',
+    spec: '§3.4',
+    level: 2,
+    async run(wire) {
+      await fill(wire);
+      wire.subscribe('one-more', 'rows');
+      const refused = await wire.next('an error');
+      expect(refused.type === 'error' && refused.id === 'one-more', `frame was ${JSON.stringify(refused)}`);
+      expect(refused.type === 'error' && !!refused.reason, 'the error gave no reason');
+
+      await wire.touch();
+      const patched: string[] = [];
+      for (let index = 1; index <= CAP; index++) {
+        const frame = await wire.next('a patch for each open subscription');
+        expect(frame.type === 'patch', `frame was ${frame.type} for '${frame.id}'`);
+        patched.push(frame.id);
+      }
+      expect(patched.sort().join() === 's-1,s-2,s-3,s-4', `the patches were for ${patched.join()}`);
+      await wire.silence();
+    },
+  },
+  {
+    name: 'an unsubscribe frees a place under the cap',
+    spec: '§3.4',
+    level: 2,
+    async run(wire) {
+      await fill(wire);
+      wire.subscribe('one-more', 'rows');
+      const refused = await wire.next('an error');
+      expect(refused.type === 'error', `frame was ${refused.type}`);
+
+      wire.unsubscribe('s-2');
+      wire.subscribe('one-more', 'rows');
+      expectSnapshot(await wire.next('a snapshot'), 'one-more');
+    },
+  },
+  {
+    name: 'resubscribing an open id at the cap replaces it',
+    spec: '§3.4',
+    level: 2,
+    async run(wire) {
+      await fill(wire);
+      wire.subscribe('s-3', 'rows', { moved: true });
+      expectSnapshot(await wire.next('a second snapshot'), 's-3');
+
+      // And it is still one of four, not one less.
+      wire.subscribe('one-more', 'rows');
+      const refused = await wire.next('an error');
+      expect(refused.type === 'error', `frame was ${refused.type}`);
+    },
+  },
+  {
+    name: 'a renewal sends a snapshot numbered one, and the patches go on from it',
+    spec: '§3.5',
+    level: 2,
+    async run(wire) {
+      wire.subscribe('a', 'rows');
+      await wire.next('a snapshot');
+      await wire.touch();
+      await wire.next('a patch');
+
+      await done(wire, 'n-1', 'renew');
+      expectSnapshot(await wire.next('a second snapshot'), 'a');
+
+      await wire.touch();
+      const patch = await wire.next('a patch');
+      expect(patch.type === 'patch' && patch.sequence === 2, `frame was ${JSON.stringify(patch)}`);
+      // One patch: the subscription that was replaced says nothing more.
+      await wire.silence();
+    },
+  },
+  {
+    name: 'a renewal asks the same question again, as it was subscribed',
+    spec: '§3.5',
+    level: 2,
+    async run(wire) {
+      wire.subscribeDeferring('t', 'counted', page('renewed', 2));
+      const before = await wire.next('a snapshot');
+      const total = totalOf(await wire.next('the total'));
+
+      await done(wire, 'n-2', 'renew');
+      const after = await wire.next('a second snapshot');
+      expectSnapshot(after, 't');
+      expect(idsOf(after) === idsOf(before), `the rows went from ${idsOf(before)} to ${idsOf(after)}`);
+      expect(totalOf(after) === total, `expected the total ${total} again, got ${totalOf(after)}`);
+      await wire.silence();
+    },
+  },
+  {
+    name: 'a renewal has the source ask again what the caller may see, on every connection',
+    spec: '§3.5',
+    level: 2,
+    async run(wire) {
+      try {
+        await done(wire, 'g-1', 'grant', { caller: 'carol', right: 'north' });
+        const carol = await wire.as('carol');
+        carol.subscribe('g', 'granted');
+        const before = await carol.next("carol's snapshot");
+        expect(idsOf(before) === 'north', `carol was answered ${idsOf(before)}`);
+
+        await done(wire, 'g-2', 'grant', { caller: 'carol', right: 'south' });
+        await done(wire, 'n-3', 'renew');
+        const after = await carol.next("carol's second snapshot");
+        expectSnapshot(after, 'g');
+        expect(idsOf(after) === 'south', `carol was answered ${idsOf(after)}`);
+      } finally {
+        wire.closeOthers();
+      }
+    },
+  },
+  {
+    name: 'a query refused at a renewal closes that subscription alone',
+    spec: '§3.5',
+    level: 2,
+    async run(wire) {
+      try {
+        await done(wire, 'g-3', 'grant', { caller: 'dave', right: 'north' });
+        const dave = await wire.as('dave');
+        dave.subscribe('g', 'granted');
+        await dave.next('a snapshot of granted');
+        dave.subscribe('r', 'rows');
+        await dave.next('a snapshot of rows');
+
+        await done(wire, 'g-4', 'grant', { caller: 'dave', right: '' });
+        await done(wire, 'n-4', 'renew');
+        const answers = [await dave.next('an answer for each'), await dave.next('an answer for each')];
+        const refused = answers.find((frame) => frame.id === 'g');
+        const kept = answers.find((frame) => frame.id === 'r');
+        expect(refused?.type === 'error' && !!refused.reason, `'g' was answered ${JSON.stringify(refused)}`);
+        expect(kept !== undefined, "'r' was not renewed");
+        expectSnapshot(kept as UpdateFrame, 'r');
+
+        await wire.touch();
+        const patch = await dave.next('a patch of rows');
+        expect(patch.type === 'patch' && patch.id === 'r', `frame was ${JSON.stringify(patch)}`);
+
+        // Closed, not waiting: the right coming back does not bring it back.
+        await done(wire, 'g-5', 'grant', { caller: 'dave', right: 'north' });
+        await done(wire, 'n-5', 'renew', { topic: 'granted' });
+        await dave.silence();
+      } finally {
+        wire.closeOthers();
+      }
+    },
+  },
+  {
+    name: 'renewing one topic leaves the others alone',
+    spec: '§3.5',
+    level: 2,
+    async run(wire) {
+      wire.subscribe('r', 'rows');
+      await wire.next('a snapshot of rows');
+      wire.subscribe('s', 'still');
+      await wire.next('a snapshot of still');
+
+      await done(wire, 'n-6', 'renew', { topic: 'still' });
+      expectSnapshot(await wire.next('a second snapshot of still'), 's');
       await wire.silence();
     },
   },

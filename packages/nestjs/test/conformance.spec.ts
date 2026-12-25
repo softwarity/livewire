@@ -145,6 +145,43 @@ class MineSource extends WindowedSource<string> {
   }
 }
 
+/** What each caller was granted: what `granted` answers by. */
+@Injectable()
+class Rights extends Map<string, string> {}
+
+/** What the caller may see, looked up when the query is read - SPEC §3.5. */
+@Injectable()
+@LiveTopic('granted')
+class GrantedSource extends WindowedSource<string> {
+  constructor(
+    private readonly feed: Feed,
+    private readonly rights: Rights,
+  ) {
+    super();
+  }
+
+  readQuery(_raw: JsonValue | undefined, opening: IncomingMessage): string {
+    const caller = new URL(opening.url ?? '/', 'http://localhost').searchParams.get('caller') || 'anonymous';
+    const right = this.rights.get(caller) ?? 'nothing';
+    if (right === '') {
+      throw new Error('nothing is granted to you any more');
+    }
+    return right;
+  }
+
+  protected keyOf(right: string): string {
+    return right;
+  }
+
+  protected wake(): Observable<unknown> {
+    return onChanges(this.feed.changes, 0, 0);
+  }
+
+  protected read(right: string): Observable<LiveWindow> {
+    return of({ rows: [{ id: right, updatedAt: 'v1' }], total: 1 });
+  }
+}
+
 /**
  * What a level 2 server must expose for the suite - SPEC §6.
  *
@@ -156,6 +193,7 @@ class FixtureCommands {
   constructor(
     private readonly feed: Feed,
     private readonly notifier: LivewireNotifier,
+    private readonly rights: Rights,
   ) {}
 
   @LiveCommand('touch')
@@ -167,9 +205,23 @@ class FixtureCommands {
   announce(): void {
     this.notifier.notify('announcements', { said: 'something happened' });
   }
+
+  @LiveCommand('grant')
+  grant(payload?: JsonValue): void {
+    const { caller, right } = payload as { caller: string; right: string };
+    this.rights.set(caller, right);
+  }
+
+  @LiveCommand('renew')
+  renew(payload?: JsonValue): void {
+    this.notifier.renew((payload as { topic?: string } | undefined)?.topic);
+  }
 }
 
-@Module({ providers: [Feed, RowsSource, StillSource, MineSource, CountedSource, FixtureCommands], exports: [Feed] })
+@Module({
+  providers: [Feed, Rights, RowsSource, StillSource, MineSource, CountedSource, GrantedSource, FixtureCommands],
+  exports: [Feed],
+})
 class FixtureModule {}
 
 describe('conformance: the NestJS server', () => {
@@ -180,7 +232,7 @@ describe('conformance: the NestJS server', () => {
   beforeAll(async () => {
     app = (
       await Test.createTestingModule({
-        imports: [LivewireModule.forRoot({ path: '/ws' }), FixtureModule],
+        imports: [LivewireModule.forRoot({ path: '/ws', maxSubscriptionsPerConnection: 4 }), FixtureModule],
       }).compile()
     ).createNestApplication();
     app.useWebSocketAdapter(new WsAdapter(app));

@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'http';
 import { LivewireGateway } from '../src/livewire.gateway';
 import { LivewireNotifier } from '../src/livewire.notifier';
 import { LivewireRegistry } from '../src/livewire.registry';
+import type { LivewireOptions } from '../src/livewire.options';
 import type { LiveSource } from '../src/live-source';
 import type { LiveWindow, UpdateFrame } from '@softwarity/livewire-protocol';
 
@@ -23,6 +24,7 @@ class FakeSocket {
 /** A source driven by hand, so a test decides when the window moves. */
 class Manual implements LiveSource<{ q: string }> {
   readonly windows = new Subject<LiveWindow>();
+  readonly failures = new Subject<Error>();
   lastQuery: { q: string } | null = null;
   closed = 0;
 
@@ -34,6 +36,7 @@ class Manual implements LiveSource<{ q: string }> {
     this.lastQuery = query;
     return new Observable<LiveWindow>((subscriber) => {
       const sub = this.windows.subscribe((window) => subscriber.next(window));
+      sub.add(this.failures.subscribe((error) => subscriber.error(error)));
       return () => {
         this.closed += 1;
         sub.unsubscribe();
@@ -49,8 +52,10 @@ describe('LivewireGateway', () => {
   let registry: LivewireRegistry;
   let source: Manual;
 
-  function gatewayOf(options: Partial<{ authorize: () => boolean; refusal: () => string }> = {}): LivewireGateway {
-    return new LivewireGateway(registry, { path: '/ws', ...options }, new LivewireNotifier());
+  let notifier: LivewireNotifier;
+
+  function gatewayOf(options: Partial<LivewireOptions> = {}): LivewireGateway {
+    return new LivewireGateway(registry, { path: '/ws', ...options }, notifier);
   }
 
   /** Subscribes the way Nest does: it consumes the returned stream itself. */
@@ -64,6 +69,7 @@ describe('LivewireGateway', () => {
 
   beforeEach(() => {
     registry = new LivewireRegistry({ getProviders: () => [] } as never, { getAllMethodNames: () => [] } as never);
+    notifier = new LivewireNotifier();
     source = new Manual();
     registry.register('rows', source);
   });
@@ -237,6 +243,186 @@ describe('LivewireGateway', () => {
       source.windows.next({ rows: [row('r1')] });
 
       expect(kept.frames).toHaveLength(1);
+    });
+  });
+
+  describe('the cap on subscriptions', () => {
+    function opened(options: Partial<LivewireOptions>) {
+      const gateway = gatewayOf(options);
+      const socket = new FakeSocket();
+      gateway.handleConnection(socket as never, request);
+      return { gateway, socket };
+    }
+
+    it('sets no limit unless told to', () => {
+      for (const options of [{}, { maxSubscriptionsPerConnection: 0 }]) {
+        const { gateway, socket } = opened(options);
+        const frames = Array.from({ length: 50 }, (_, index) =>
+          subscribe(gateway, socket, { id: `s-${index}`, topic: 'rows' }).frames,
+        );
+        source.windows.next({ rows: [] });
+        expect(frames.every(([frame]) => frame.type === 'snapshot')).toBe(true);
+      }
+    });
+
+    it('refuses one too many under its id, and opens nothing', () => {
+      const { gateway, socket } = opened({ maxSubscriptionsPerConnection: 1 });
+      const kept = subscribe(gateway, socket, { id: 'a', topic: 'rows' });
+      const refused = subscribe(gateway, socket, { id: 'b', topic: 'rows' });
+      source.windows.next({ rows: [row('r1')] });
+
+      expect(refused.frames).toEqual([
+        { id: 'b', type: 'error', reason: 'Too many subscriptions on this connection: 1 at most' },
+      ]);
+      expect(kept.frames).toHaveLength(1);
+      expect(socket.closedWith).toBeNull();
+    });
+
+    it('lets an open id move, and a closed one leave its place', () => {
+      const { gateway, socket } = opened({ maxSubscriptionsPerConnection: 1 });
+      subscribe(gateway, socket, { id: 'a', topic: 'rows' });
+      const moved = subscribe(gateway, socket, { id: 'a', topic: 'rows' });
+      source.windows.next({ rows: [] });
+      gateway.unsubscribe(socket as never, { id: 'a' });
+      const next = subscribe(gateway, socket, { id: 'b', topic: 'rows' });
+      source.windows.next({ rows: [] });
+
+      expect(moved.frames.map((one) => one.type)).toEqual(['snapshot']);
+      expect(next.frames.map((one) => one.type)).toEqual(['snapshot']);
+    });
+  });
+
+  describe('renewing', () => {
+    /** Refuses once told to. */
+    class Gated extends Manual {
+      refusing = false;
+      readonly openings: IncomingMessage[] = [];
+
+      override readQuery(raw: unknown, opening?: IncomingMessage): { q: string } {
+        this.openings.push(opening as IncomingMessage);
+        if (this.refusing) {
+          throw new Error('not any more');
+        }
+        return super.readQuery(raw);
+      }
+    }
+
+    let gated: Gated;
+    let gateway: LivewireGateway;
+    let socket: FakeSocket;
+
+    beforeEach(() => {
+      gated = new Gated();
+      registry.register('gated', gated);
+      gateway = gatewayOf();
+      socket = new FakeSocket();
+      gateway.handleConnection(socket as never, request);
+    });
+
+    it('asks the source again with the same query and opening, and sends a snapshot numbered one', () => {
+      const { frames } = subscribe(gateway, socket, { id: 'g', topic: 'gated', query: { q: 'x' } });
+      gated.windows.next({ rows: [row('r1')] });
+      gated.windows.next({ rows: [row('r2')] });
+
+      notifier.renew();
+      gated.windows.next({ rows: [row('r2')] });
+      gated.windows.next({ rows: [row('r3')] });
+
+      expect(gated.openings).toEqual([request, request]);
+      expect(gated.openings[1]).toBe(request);
+      expect(gated.lastQuery).toEqual({ q: 'x' });
+      expect(gated.closed).toBe(1);
+      expect(frames.map((one) => `${one.type} ${(one as { sequence: number }).sequence}`)).toEqual([
+        'snapshot 1',
+        'patch 2',
+        'snapshot 1',
+        'patch 2',
+      ]);
+    });
+
+    it('closes the one whose query is refused now, and no other', () => {
+      const lost = subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      const kept = subscribe(gateway, socket, { id: 'r', topic: 'rows' });
+      gated.refusing = true;
+      notifier.renew();
+      gated.windows.next({ rows: [] });
+      source.windows.next({ rows: [] });
+
+      expect(lost.frames).toEqual([{ id: 'g', type: 'error', reason: 'not any more' }]);
+      expect(gated.closed).toBe(1);
+      expect(kept.frames.map((one) => one.type)).toEqual(['snapshot']);
+
+      gated.refusing = false;
+      notifier.renew();
+      expect(gated.openings).toHaveLength(2);
+    });
+
+    it('renews one topic when told which', () => {
+      subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      subscribe(gateway, socket, { id: 'r', topic: 'rows' });
+      notifier.renew('gated');
+
+      expect(gated.closed).toBe(1);
+      expect(source.closed).toBe(0);
+    });
+
+    it('reads the query as it was sent, whatever the source did to it', () => {
+      const asked: string[] = [];
+      gated.readQuery = (raw: unknown) => {
+        const given = raw as { q: string };
+        asked.push(given.q);
+        given.q = 'changed';
+        return given;
+      };
+      subscribe(gateway, socket, { id: 'g', topic: 'gated', query: { q: 'x' } });
+      notifier.renew();
+
+      expect(asked).toEqual(['x', 'x']);
+    });
+
+    it('tells a list whose read failed, and frees its place', () => {
+      gateway = gatewayOf({ maxSubscriptionsPerConnection: 1 });
+      gateway.handleConnection(socket as never, request);
+      const failed = subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      gated.failures.next(new Error('the database is gone'));
+      const next = subscribe(gateway, socket, { id: 'r', topic: 'rows' });
+      source.windows.next({ rows: [] });
+
+      expect(failed.frames).toEqual([{ id: 'g', type: 'error', reason: 'The list could not be read' }]);
+      expect(next.frames.map((one) => one.type)).toEqual(['snapshot']);
+    });
+
+    it('leaves what was closed closed', () => {
+      subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      gateway.unsubscribe(socket as never, { id: 'g' });
+      const other = new FakeSocket();
+      gateway.handleConnection(other as never, request);
+      subscribe(gateway, other, { id: 'g', topic: 'gated' });
+      gateway.handleDisconnect(other as never);
+      notifier.renew();
+
+      expect(gated.openings).toHaveLength(2);
+    });
+
+    /** Nest subscribes to what `subscribe` returns a little later. */
+    it('counts even before Nest listens to the subscription', () => {
+      const pending = gateway.subscribe(socket as never, { id: 'g', topic: 'gated' });
+      gated.refusing = true;
+      notifier.renew();
+      const frames: unknown[] = [];
+      pending.subscribe((response) => frames.push(response.data));
+
+      expect(frames).toEqual([{ id: 'g', type: 'error', reason: 'not any more' }]);
+    });
+
+    it('answers a subscribe the source refuses with an error, and keeps what was open', () => {
+      const kept = subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      gated.refusing = true;
+      const refused = subscribe(gateway, socket, { id: 'g', topic: 'gated' });
+      gated.windows.next({ rows: [] });
+
+      expect(refused.frames).toEqual([{ id: 'g', type: 'error', reason: 'not any more' }]);
+      expect(kept.frames.map((one) => one.type)).toEqual(['snapshot']);
     });
   });
 

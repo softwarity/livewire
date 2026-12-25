@@ -5,7 +5,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use futures_util::{FutureExt, Stream, StreamExt};
@@ -35,6 +35,7 @@ type Authorize = Box<dyn Fn(&Opening) -> Result<(), String> + Send + Sync>;
 #[derive(Default)]
 pub struct Options {
     authorize: Option<Authorize>,
+    max_subscriptions: usize,
 }
 
 impl Options {
@@ -54,6 +55,17 @@ impl Options {
         authorize: impl Fn(&Opening) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         self.authorize = Some(Box::new(authorize));
+        self
+    }
+
+    /// How many subscriptions one connection may hold open — SPEC §3.4.
+    /// Without it, or with 0, there is no limit.
+    ///
+    /// One too many is answered by an `error` under its id; the socket and its
+    /// other subscriptions are left alone. Per connection: a user has one per
+    /// tab, so count what one tab of yours opens.
+    pub fn max_subscriptions_per_connection(mut self, limit: usize) -> Self {
+        self.max_subscriptions = limit;
         self
     }
 }
@@ -102,9 +114,10 @@ pub trait TextSink: Send {
 struct ServerInner {
     registry: Registry,
     authorize: Option<Authorize>,
-    /// Every open connection, so a notification reaches all of them — SPEC
-    /// §6.2.
-    listeners: Mutex<HashMap<u64, mpsc::Sender<Outgoing>>>,
+    max_subscriptions: usize,
+    /// Every open connection, so a notification and a renewal reach all of
+    /// them — SPEC §6.2, §3.5. Weak: it is the socket that keeps one alive.
+    listeners: Mutex<HashMap<u64, Weak<ConnectionInner>>>,
     next: AtomicU64,
 }
 
@@ -125,6 +138,7 @@ impl Server {
             inner: Arc::new(ServerInner {
                 registry,
                 authorize: options.authorize,
+                max_subscriptions: options.max_subscriptions,
                 listeners: Mutex::default(),
                 next: AtomicU64::new(0),
             }),
@@ -165,15 +179,16 @@ impl Server {
         }
 
         let number = self.inner.next.fetch_add(1, Ordering::Relaxed);
-        lock(&self.inner.listeners).insert(number, outbox.clone());
         let inner = Arc::new(ConnectionInner {
             server: self.clone(),
             number,
             opening: Arc::new(opening),
             outbox,
+            changing: Mutex::default(),
             subscriptions: Mutex::default(),
             generation: AtomicU64::new(0),
         });
+        lock(&self.inner.listeners).insert(number, Arc::downgrade(&inner));
         (Connection { inner: Some(inner) }, Outbox(receiver))
     }
 
@@ -190,17 +205,64 @@ impl Server {
                 payload: payload.as_ref(),
             },
         );
-        for (number, outbox) in lock(&self.inner.listeners).iter() {
-            if outbox.try_send(Outgoing::Text(text.clone())).is_err() {
-                tracing::warn!(topic, connection = number, "could not notify");
+        for connection in self.connections() {
+            let sent = connection.outbox.try_send(Outgoing::Text(text.clone()));
+            if sent.is_err() {
+                tracing::warn!(topic, connection = connection.number, "could not notify");
             }
         }
     }
+
+    /// Reads every open subscription again as if it had just been opened —
+    /// SPEC §3.5.
+    ///
+    /// For when what a caller may see has changed, rather than the rows: each
+    /// source is asked `read_query` again, with the request that opened the
+    /// socket, and the client gets a fresh snapshot. A query it now refuses
+    /// closes that subscription, with an error. Call it once the new rights
+    /// can be read.
+    ///
+    /// What `read_query` looks up has to be in the query and in its key: a
+    /// source that only looks it up in `read` may be answered by a shared
+    /// read. The request itself is as old as the socket, and so are the roles
+    /// of its token.
+    ///
+    /// Every query was read again once it returns. Like
+    /// [`Connection::receive`], it must be called inside a Tokio runtime; and
+    /// never from a `read_query`.
+    pub fn renew(&self) {
+        for connection in self.connections() {
+            connection.renew(None);
+        }
+    }
+
+    /// [`renew`](Server::renew), for the subscriptions of one topic.
+    pub fn renew_topic(&self, topic: &str) {
+        for connection in self.connections() {
+            connection.renew(Some(topic));
+        }
+    }
+
+    /// The open connections. Collected, so that nothing runs under the lock.
+    fn connections(&self) -> Vec<Arc<ConnectionInner>> {
+        lock(&self.inner.listeners)
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
 }
 
-/// One subscription: which generation of its id it is, and the task that
-/// publishes it.
+/// What a `subscribe` asked for, as it was received: a renewal reads it again.
+struct Asked {
+    topic: String,
+    query: Value,
+    defer_total: bool,
+}
+
+/// One subscription: what it asked for, which generation of its id it is, and
+/// the task that publishes it.
 struct Subscription {
+    asked: Arc<Asked>,
     generation: u64,
     task: AbortHandle,
 }
@@ -211,6 +273,11 @@ struct ConnectionInner {
     /// Who is asking, for every subscription of this socket — SPEC §5.5.
     opening: Arc<Opening>,
     outbox: mpsc::Sender<Outgoing>,
+    /// Held while the subscriptions change, from reading a query to opening
+    /// what it asks for. A renewal then waits for a subscribe that read its
+    /// query just before, and renews it too — SPEC §3.5. `subscriptions` has a
+    /// lock of its own, never held while a source is asked anything.
+    changing: Mutex<()>,
     subscriptions: Mutex<HashMap<String, Subscription>>,
     generation: AtomicU64,
 }
@@ -271,6 +338,8 @@ impl Drop for Connection {
     fn drop(&mut self) {
         if let Some(inner) = &self.inner {
             lock(&inner.server.inner.listeners).remove(&inner.number);
+            // After a renewal under way, which finds nothing open afterwards.
+            let _changing = lock(&inner.changing);
             let closing: Vec<Subscription> = lock(&inner.subscriptions)
                 .drain()
                 .map(|(_, subscription)| subscription)
@@ -299,27 +368,69 @@ impl ConnectionInner {
             .get("topic")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let query = data.get("query").unwrap_or(&Value::Null);
-        // Only `true` asks for the rows without waiting for the total (§5.6).
-        let defer_total = data.get("deferTotal") == Some(&Value::Bool(true));
+        let asked = Arc::new(Asked {
+            topic: topic.to_owned(),
+            query: data.get("query").cloned().unwrap_or(Value::Null),
+            // Only `true` asks for the rows without waiting for the total
+            // (§5.6).
+            defer_total: data.get("deferTotal") == Some(&Value::Bool(true)),
+        });
 
-        let watching =
-            match self
-                .server
-                .inner
-                .registry
-                .watch(topic, query, &self.opening, defer_total)
-            {
-                Ok(watching) => watching,
-                Err(refused) => {
-                    let reason = match refused {
-                        Refused::NoTopic => format!("No topic '{topic}'"),
-                        Refused::Query(reason) => reason,
-                    };
-                    self.post(text_of(UPDATE_EVENT, ErrorFrame::new(id, &reason)));
-                    return;
-                }
-            };
+        let _changing = lock(&self.changing);
+        let limit = self.server.inner.max_subscriptions;
+        // One more, not one that moves: an open id keeps its place (§3.4).
+        let full = limit > 0 && {
+            let subscriptions = lock(&self.subscriptions);
+            subscriptions.len() >= limit && !subscriptions.contains_key(id)
+        };
+        if full {
+            self.refuse(
+                id,
+                &format!("Too many subscriptions on this connection: {limit} at most"),
+            );
+        } else if let Err(reason) = self.start(id, asked) {
+            self.refuse(id, &reason);
+        }
+    }
+
+    /// Reads the open subscriptions again, or those of a topic, as if they had
+    /// just been opened — SPEC §3.5.
+    fn renew(self: &Arc<Self>, topic: Option<&str>) {
+        let _changing = lock(&self.changing);
+        let open: Vec<(String, Arc<Asked>)> = lock(&self.subscriptions)
+            .iter()
+            .filter(|(_, open)| topic.is_none_or(|topic| open.asked.topic == topic))
+            .map(|(id, open)| (id.clone(), Arc::clone(&open.asked)))
+            .collect();
+        for (id, asked) in open {
+            // Its query was fine once, but a lookup that panics now must not
+            // leave the other subscriptions on what they had.
+            let started = std::panic::catch_unwind(AssertUnwindSafe(|| self.start(&id, asked)))
+                .unwrap_or_else(|_| Err("the query could not be read".to_owned()));
+            if let Err(reason) = started {
+                self.close(&id);
+                self.refuse(&id, &reason);
+            }
+        }
+    }
+
+    fn refuse(&self, id: &str, reason: &str) {
+        self.post(text_of(UPDATE_EVENT, ErrorFrame::new(id, reason)));
+    }
+
+    /// Starts what was asked in place of whatever is open under that id, or
+    /// answers why not and leaves everything as it was. The caller holds
+    /// `changing`.
+    fn start(self: &Arc<Self>, id: &str, asked: Arc<Asked>) -> Result<(), String> {
+        let watching = self
+            .server
+            .inner
+            .registry
+            .watch(&asked.topic, &asked.query, &self.opening, asked.defer_total)
+            .map_err(|refused| match refused {
+                Refused::NoTopic => format!("No topic '{}'", asked.topic),
+                Refused::Query(reason) => reason,
+            })?;
 
         // Replaces whatever was open under this id: the same id twice is a
         // window that moved, and two live windows feeding one list would
@@ -338,6 +449,7 @@ impl ConnectionInner {
             subscriptions.insert(
                 id.to_owned(),
                 Subscription {
+                    asked,
                     generation,
                     task: task.abort_handle(),
                 },
@@ -346,13 +458,20 @@ impl ConnectionInner {
         if let Some(replaced) = replaced {
             replaced.task.abort();
         }
+        Ok(())
     }
 
     fn on_unsubscribe(&self, data: &Value) {
         let Some(id) = id_of(data) else {
             return;
         };
+        let _changing = lock(&self.changing);
         // An unknown id is ignored; the other subscriptions are untouched.
+        self.close(id);
+    }
+
+    /// Ends what is open under an id, if anything. The caller holds `changing`.
+    fn close(&self, id: &str) {
         let closed = lock(&self.subscriptions).remove(id);
         if let Some(closed) = closed {
             closed.task.abort();
@@ -943,6 +1062,207 @@ mod tests {
         drop(client);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(server.registry().reads_running(), 0);
+    }
+
+    // ── The cap (SPEC §3.4) and the renewal (SPEC §3.5).
+
+    /// The queries a source was handed, each with who asked.
+    type Handed = Arc<Mutex<Vec<(Value, Option<String>)>>>;
+
+    /// Answers by what was granted, looked up when the query is read.
+    #[derive(Clone)]
+    struct Gated {
+        right: Arc<Mutex<String>>,
+        asked: Handed,
+    }
+
+    impl Gated {
+        fn grant(&self, right: &str) {
+            *lock(&self.right) = right.to_owned();
+        }
+    }
+
+    impl Source for Gated {
+        type Query = String;
+
+        fn read_query(&self, raw: &Value, opening: &Opening) -> Result<String, String> {
+            let caller = opening.header("x-caller").map(str::to_owned);
+            lock(&self.asked).push((raw.clone(), caller));
+            let right = lock(&self.right).clone();
+            match right.as_str() {
+                "" => Err("not any more".to_owned()),
+                "panic" => panic!("the lookup blew up"),
+                _ => Ok(right),
+            }
+        }
+
+        fn key(&self, right: &String) -> String {
+            right.clone()
+        }
+
+        fn wake(&self, _right: &String) -> Wake {
+            Wake::never()
+        }
+
+        async fn read(&self, right: &String) -> Result<Window, Error> {
+            Ok(Window::new(vec![Row::new(right.clone(), "v1")]))
+        }
+    }
+
+    fn renewable(options: Options) -> (Server, Manual, Gated) {
+        let (server, rows) = server_of(options);
+        let gated = Gated {
+            right: Arc::new(Mutex::new("north".to_owned())),
+            asked: Arc::default(),
+        };
+        server.registry().register("gated", gated.clone());
+        (server, rows, gated)
+    }
+
+    /// The next frame, as "id type".
+    async fn said(client: &mut Client) -> String {
+        let frame = client.update().await;
+        format!(
+            "{} {}",
+            frame["id"].as_str().unwrap(),
+            frame["type"].as_str().unwrap()
+        )
+    }
+
+    #[tokio::test]
+    async fn there_is_no_cap_unless_told_to() {
+        let (_server, _source, mut client) = setup();
+        for index in 0..50 {
+            let id = format!("s-{index}");
+            client.send(SUBSCRIBE_EVENT, json!({"id": id, "topic": "rows"}));
+            assert_eq!(said(&mut client).await, format!("{id} snapshot"));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_subscription_too_many_is_refused_alone() {
+        let options = Options::default().max_subscriptions_per_connection(1);
+        let (server, source, _gated) = renewable(options);
+        let mut client = client_of(&server);
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        assert_eq!(said(&mut client).await, "a snapshot");
+
+        client.send(SUBSCRIBE_EVENT, json!({"id": "b", "topic": "gated"}));
+        assert_eq!(
+            client.update().await,
+            json!({"id": "b", "type": "error", "reason": "Too many subscriptions on this connection: 1 at most"})
+        );
+        assert_eq!(server.registry().reads_running(), 1);
+        source.move_to(vec![Row::new("r1", "v1")]);
+        assert_eq!(said(&mut client).await, "a patch");
+
+        // Moving is not one more, another connection has its own places, and a
+        // closed subscription leaves its own.
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        assert_eq!(said(&mut client).await, "a snapshot");
+        let mut other = client_of(&server);
+        other.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        assert_eq!(said(&mut other).await, "a snapshot");
+        client.send(UNSUBSCRIBE_EVENT, json!({"id": "a"}));
+        client.send(SUBSCRIBE_EVENT, json!({"id": "b", "topic": "gated"}));
+        assert_eq!(said(&mut client).await, "b snapshot");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_asks_the_source_again_and_starts_the_sequence_over() {
+        let (server, source, gated) = renewable(Options::default());
+        let request = http::Request::get("/ws")
+            .header("x-caller", "alice")
+            .body(())
+            .unwrap();
+        let (connection, outbox) = server.open(request.into());
+        let mut client = Client { connection, outbox };
+        client.send(
+            SUBSCRIBE_EVENT,
+            json!({"id": "g", "topic": "gated", "query": {"q": "x"}}),
+        );
+        assert_eq!(client.update().await["rows"][0]["id"], "north");
+
+        gated.grant("south");
+        server.renew();
+        let frame = client.update().await;
+        assert_eq!(
+            (&frame["rows"][0]["id"], &frame["sequence"]),
+            (&json!("south"), &json!(1))
+        );
+        let expected = (json!({"q": "x"}), Some("alice".to_owned()));
+        assert_eq!(*lock(&gated.asked), vec![expected.clone(), expected]);
+
+        // The patches go on from that snapshot, and come once.
+        client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+        client.update().await;
+        server.renew_topic("rows");
+        assert_eq!(said(&mut client).await, "a snapshot");
+        source.move_to(vec![Row::new("r1", "v1")]);
+        assert_eq!(client.update().await["sequence"], 2);
+        client.nothing(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn a_query_refused_at_a_renewal_closes_that_subscription_alone() {
+        for right in ["", "panic"] {
+            let (server, _source, gated) = renewable(Options::default());
+            let mut client = client_of(&server);
+            client.send(SUBSCRIBE_EVENT, json!({"id": "g", "topic": "gated"}));
+            client.update().await;
+            client.send(SUBSCRIBE_EVENT, json!({"id": "r", "topic": "rows"}));
+            client.update().await;
+
+            gated.grant(right);
+            server.renew();
+            let mut answers = [said(&mut client).await, said(&mut client).await];
+            answers.sort();
+            assert_eq!(answers, ["g error", "r snapshot"]);
+
+            // Closed, not waiting for its right to come back.
+            gated.grant("north");
+            server.renew_topic("gated");
+            client.nothing(Duration::from_millis(50)).await;
+            assert_eq!(server.registry().reads_running(), 1);
+        }
+    }
+
+    // Nothing is left behind by renewals racing subscribes, unsubscribes and
+    // connections that close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn renewals_racing_subscriptions_leave_nothing_behind() {
+        let (server, _source, _gated) = renewable(Options::default());
+        let renewing: Vec<_> = (0..3)
+            .map(|_| {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        server.renew();
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        for index in 0..200 {
+            let client = client_of(&server);
+            client.send(SUBSCRIBE_EVENT, json!({"id": "a", "topic": "rows"}));
+            client.send(SUBSCRIBE_EVENT, json!({"id": "g", "topic": "gated"}));
+            if index % 2 == 0 {
+                client.send(UNSUBSCRIBE_EVENT, json!({"id": "a"}));
+            }
+            tokio::task::yield_now().await;
+        }
+        for task in renewing {
+            task.await.unwrap();
+        }
+        for _ in 0..100 {
+            if server.registry().reads_running() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.registry().reads_running(), 0);
+        assert!(lock(&server.inner.listeners).is_empty());
     }
 
     // ── Level 2, SPEC §6.

@@ -36,13 +36,13 @@ réaliste (trois jours). Élargir se paie sur ces trois lignes à la fois.
 | | | tests |
 |---|---|---|
 | ✅ | `packages/protocol` — types + **SPEC.md normative** | 15 |
-| ✅ | `packages/mock` — serveur en mémoire + **les deux suites de conformité** | 116 |
-| ✅ | `packages/nestjs` — implémentation serveur | 73 |
-| ✅ | `packages/angular` — implémentation client | 60 |
-| ✅ | `go/` — implémentation Go | 48, sous `-race` |
-| ✅ | `quarkus/` — implémentation Quarkus | 19 |
-| ✅ | `rust/` — implémentation Rust (cœur sans transport + adaptateur axum) | 69 |
-| ✅ | conformité — 27 scénarios serveur × 5 serveurs, 16 scénarios client | |
+| ✅ | `packages/mock` — serveur en mémoire + **les deux suites de conformité** | 156 |
+| ✅ | `packages/nestjs` — implémentation serveur | 93 |
+| ✅ | `packages/angular` — implémentation client | 61 |
+| ✅ | `go/` — implémentation Go | 59, sous `-race` |
+| ✅ | `quarkus/` — implémentation Quarkus | 24 |
+| ✅ | `rust/` — implémentation Rust (cœur sans transport + adaptateur axum) | 74 |
+| ✅ | conformité — 36 scénarios serveur × 5 serveurs, 17 scénarios client | |
 | ✅ | doc GitHub Pages, avec démo pilotée par le serveur en mémoire | |
 | ✅ | CI : `unit-tests`, `release` (deux tags), `tag`, `deploy-doc` | |
 | ✅ | **publication** — 0.1.0 sur npm, `go/v0.1.0`, Release GitHub | |

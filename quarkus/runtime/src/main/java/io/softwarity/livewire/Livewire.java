@@ -32,13 +32,14 @@ import io.vertx.ext.web.RoutingContext;
  * <pre>
  * livewire.path=/live          # where the socket is opened (default /livewire)
  * livewire.coalesce=300ms      # how long a burst of changes gathers before a read
+ * livewire.max-subscriptions-per-connection=20   # one more is refused (default 0, no limit)
  * </pre>
  *
  * The sources are the beans annotated {@link LiveTopic}, a {@link Source} or a
  * {@link SourceWithContext}, the commands the {@link LiveCommand}
  * methods of the beans implementing {@link LiveCommands}, and a {@link LivewireAuthorizer} bean,
  * if there is one, decides who may open the socket. {@link #notify} tells every client
- * something happened.
+ * something happened, {@link #renew} reads their subscriptions again.
  */
 @ApplicationScoped
 public class Livewire {
@@ -74,6 +75,13 @@ public class Livewire {
     @ConfigProperty(name = "livewire.coalesce", defaultValue = "300ms")
     Duration coalesce;
 
+    /**
+     * How many subscriptions one connection may hold open — SPEC §3.4; 0 sets no limit. Per
+     * connection: a user has one per tab.
+     */
+    @ConfigProperty(name = "livewire.max-subscriptions-per-connection", defaultValue = "0")
+    int maxSubscriptions;
+
     @SuppressWarnings("rawtypes")
     private final Map<String, Source> topics = new HashMap<>();
     private final Map<String, Command> commands = new HashMap<>();
@@ -102,6 +110,31 @@ public class Livewire {
         String frame = frames.envelope(Frames.NOTIFY, frames.notifyOf(topic, payload));
         for (Connection connection : connections) {
             connection.send(frame);
+        }
+    }
+
+    /**
+     * Reads every open subscription again as if it had just been opened — SPEC §3.5.
+     *
+     * <p>For when what a caller may see has changed, rather than the rows: each source is asked
+     * {@code readQuery} again, with the request that opened the socket, and the client gets a
+     * fresh snapshot. A query it now refuses closes that subscription, with an error. Call it
+     * once the new rights can be read, so after the transaction that wrote them; it returns at
+     * once, and each socket is renewed on its own event loop, where {@code readQuery} must not
+     * block.
+     *
+     * <p>What {@code readQuery} looks up has to be in the query and in its key: a source that only
+     * looks it up while reading may be answered by a shared read. The request itself is as old as
+     * the socket, and so are the roles of its token.
+     */
+    public void renew() {
+        renew(null);
+    }
+
+    /** The same for the subscriptions of one topic; all of them when it is null. */
+    public void renew(String topic) {
+        for (Connection connection : connections) {
+            connection.renew(topic);
         }
     }
 
@@ -139,6 +172,10 @@ public class Livewire {
 
     Command command(String name) {
         return commands.get(name);
+    }
+
+    int maxSubscriptions() {
+        return maxSubscriptions;
     }
 
     Registry registry() {

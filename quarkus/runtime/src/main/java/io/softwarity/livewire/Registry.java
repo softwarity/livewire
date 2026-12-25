@@ -103,13 +103,19 @@ final class Registry {
                 watcher.accept(shared.last);
             }
         }
-        if (started != null) {
-            start(started);
-        }
-        if (fresh) {
-            start(shared);
-        }
         Shared watched = shared;
+        try {
+            if (started != null) {
+                start(started);
+            }
+            if (fresh) {
+                start(shared);
+            }
+        } catch (RuntimeException failed) {
+            // The source's wake threw: nothing would ever leave this read otherwise.
+            leave(watched, id);
+            throw failed;
+        }
         return () -> leave(watched, id);
     }
 

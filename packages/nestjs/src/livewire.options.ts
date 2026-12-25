@@ -26,4 +26,13 @@ export interface LivewireOptions {
    * leaves the screen showing nothing with no way to tell why.
    */
   refusal?: (request: IncomingMessage) => string;
+
+  /**
+   * How many subscriptions one connection may hold open - SPEC §3.4.
+   *
+   * Absent or 0 sets no limit. One too many is answered by an error under its
+   * id; the socket and its other subscriptions are left alone. Per connection:
+   * a user has one per tab, so count what one tab of yours opens.
+   */
+  maxSubscriptionsPerConnection?: number;
 }

@@ -122,6 +122,6 @@ in the page, with every frame shown both ways.
 ## Status
 
 Extracted from a service in production. The protocol is specified, and five
-server implementations pass the same twenty-seven conformance scenarios — in-memory,
+server implementations pass the same thirty-six conformance scenarios — in-memory,
 NestJS, Go, Quarkus and Rust. Published: npm, the Go module proxy and Maven Central. See [TODO.md](./TODO.md) for what is
 done, what is next, and why in that order.

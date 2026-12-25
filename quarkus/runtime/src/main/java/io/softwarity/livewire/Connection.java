@@ -44,14 +44,19 @@ final class Connection {
     private static final class Subscription {
 
         final String id;
+        final String topic;
+        /** The frame as it was received, to be read again by a renewal — SPEC §3.5. */
+        final JsonNode asked;
         Runnable leave;
         List<Row> sent = List.of();
         int sequence;
         boolean first = true;
         boolean closed;
 
-        Subscription(String id) {
+        Subscription(String id, String topic, JsonNode asked) {
             this.id = id;
+            this.topic = topic;
+            this.asked = asked;
         }
     }
 
@@ -77,38 +82,87 @@ final class Connection {
         }
     }
 
-    @SuppressWarnings("rawtypes")
     private void onSubscribe(JsonNode data) {
         String id = text(data, "id");
         if (id == null) {
             // No id, nothing to answer under: ignored in silence (SPEC §2.1).
             return;
         }
+        // One more, not one that moves: an open id keeps its place (SPEC §3.4).
+        int cap = server.maxSubscriptions();
+        if (cap > 0 && subscriptions.size() >= cap && !subscriptions.containsKey(id)) {
+            write(server.frames().errorOf(id, "Too many subscriptions on this connection: " + cap + " at most"));
+            return;
+        }
+        String refused = open(id, data);
+        if (refused != null) {
+            write(server.frames().errorOf(id, refused));
+        }
+    }
+
+    /**
+     * Reads the open subscriptions again, or those of a topic, as if just opened — SPEC §3.5.
+     * On the socket's context like everything else here, so a subscribe is wholly before it,
+     * and renewed, or wholly after it.
+     */
+    void renew(String topic) {
+        context.runOnContext(ignored -> {
+            for (Subscription open : new ArrayList<>(subscriptions.values())) {
+                if (topic != null && !topic.equals(open.topic)) {
+                    continue;
+                }
+                String refused = open(open.id, open.asked);
+                if (refused != null) {
+                    close(open.id);
+                    write(server.frames().errorOf(open.id, refused));
+                }
+            }
+        });
+    }
+
+    /**
+     * Starts what a frame asks for in place of whatever is open under its id, or answers why
+     * not and leaves everything as it was.
+     */
+    @SuppressWarnings("rawtypes")
+    private String open(String id, JsonNode data) {
         String topic = data.path("topic").asText("");
         Source source = server.source(topic);
         if (source == null) {
-            write(server.frames().errorOf(id, "No topic '" + topic + "'"));
-            return;
+            return "No topic '" + topic + "'";
         }
         Object query;
         try {
             JsonNode raw = data.get("query");
-            JsonNode given = raw == null || raw.isNull() ? null : raw;
+            // A copy: what the source does to it must not be what a renewal reads again.
+            JsonNode given = raw == null || raw.isNull() ? null : raw.deepCopy();
             query = source instanceof Contextual<?> contextual ? contextual.readQuery(given, opening) : source.readQuery(given);
         } catch (RuntimeException refused) {
-            write(server.frames().errorOf(id, refused.getMessage() == null ? "Query refused" : refused.getMessage()));
-            return;
+            return reasonOf(refused);
         }
         // The same id twice is a window that moved: the previous one ends before the new one
         // starts, and its sequence restarts at 1 (SPEC §3.2).
         close(id);
-        Subscription subscription = new Subscription(id);
+        Subscription subscription = new Subscription(id, topic, data);
         subscriptions.put(id, subscription);
         // Only `true` asks for the rows without waiting for the total (SPEC §5.6).
         JsonNode deferring = data.get("deferTotal");
         boolean deferTotal = deferring != null && deferring.isBoolean() && deferring.booleanValue();
-        subscription.leave = server.registry().watch(topic, source, query, deferTotal,
-                window -> context.runOnContext(ignored -> publish(subscription, window)));
+        try {
+            subscription.leave = server.registry().watch(topic, source, query, deferTotal,
+                    window -> context.runOnContext(ignored -> publish(subscription, window)));
+        } catch (RuntimeException failed) {
+            // Its key or its wake threw. This one is closed and told; the others go on.
+            LOG.errorf(failed, "livewire: topic '%s' could not be watched", topic);
+            subscription.closed = true;
+            subscriptions.remove(id);
+            return reasonOf(failed);
+        }
+        return null;
+    }
+
+    private static String reasonOf(RuntimeException refused) {
+        return refused.getMessage() == null ? "Query refused" : refused.getMessage();
     }
 
     /**

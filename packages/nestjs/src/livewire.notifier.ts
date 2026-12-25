@@ -27,8 +27,13 @@ import type { Observable } from 'rxjs';
 export class LivewireNotifier {
   private readonly notices = new Subject<NotifyFrame>();
 
+  private readonly renewed = new Subject<string | undefined>();
+
   /** What the gateway sends on, and nothing else subscribes to. */
   readonly notifications: Observable<NotifyFrame> = this.notices.asObservable();
+
+  /** What the gateway renews: a topic, or everything. */
+  readonly renewals: Observable<string | undefined> = this.renewed.asObservable();
 
   /**
    * Tells every open socket.
@@ -39,5 +44,22 @@ export class LivewireNotifier {
    */
   notify(topic: string, payload?: JsonValue): void {
     this.notices.next(payload === undefined ? { topic } : { topic, payload });
+  }
+
+  /**
+   * Reads every open subscription again as if it had just been opened, or those
+   * of one topic - SPEC §3.5.
+   *
+   * For when what a caller may see has changed, rather than the rows: each
+   * source is asked `readQuery` again, with the request that opened the socket,
+   * and the client gets a fresh snapshot. A query it now refuses closes that
+   * subscription, with an error. Call it once the new rights can be read.
+   *
+   * What `readQuery` looks up has to be in the query and in its key: a source
+   * that only looks it up while reading may be answered by a shared read. The
+   * request itself is as old as the socket, and so are the roles of its token.
+   */
+  renew(topic?: string): void {
+    this.renewed.next(topic);
   }
 }

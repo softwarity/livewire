@@ -1,8 +1,8 @@
 import { Inject, Logger } from '@nestjs/common';
 import { ConnectedSocket, MessageBody, SubscribeMessage, WebSocketGateway } from '@nestjs/websockets';
 import type { OnGatewayConnection, OnGatewayDisconnect, WsResponse } from '@nestjs/websockets';
-import { EMPTY, Observable, Subject, Subscription, defer, from, isObservable, of } from 'rxjs';
-import { catchError, map, takeUntil } from 'rxjs/operators';
+import { EMPTY, Observable, ReplaySubject, Subscription, defer, from, isObservable, of } from 'rxjs';
+import { catchError, map, switchAll } from 'rxjs/operators';
 import type { IncomingMessage } from 'http';
 import { ACK_EVENT, NOTIFY_EVENT, NOT_AUTHORISED, UPDATE_EVENT, patchOf, snapshotOf } from '@softwarity/livewire-protocol';
 import type {
@@ -26,6 +26,18 @@ interface Socket {
   close(code?: number, reason?: string): void;
 }
 
+/** One subscription: what was asked, and what is being sent for it. */
+interface Open {
+  /** As it was received, to be read again by a renewal - SPEC §3.5. */
+  readonly asked: SubscribeFrame;
+  /**
+   * The frames to send, replaced as a whole by a renewal and by nothing at all
+   * when it closes. Replayed, because Nest subscribes to what `subscribe`
+   * returns a little later, and either may happen in between.
+   */
+  readonly frames: ReplaySubject<Observable<UpdateFrame>>;
+}
+
 /**
  * One socket per client, every live list on it.
  *
@@ -42,16 +54,16 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
   private readonly logger = new Logger('livewire');
 
   /**
-   * Per socket, one closer per live subscription, and the proof the socket is
+   * Per socket, its live subscriptions by id, and the proof the socket is
    * authorised at all.
    *
-   * Firing one ends that subscription and nothing else - which is what a screen
+   * Closing one ends that subscription and nothing else - which is what a screen
    * changing its filters does, and what leaving a screen does, without
    * disturbing the lists still open beside it.
    */
-  private readonly sockets = new Map<Socket, Map<string, Subject<void>>>();
+  private readonly sockets = new Map<Socket, Map<string, Open>>();
 
-  /** What each socket is listening to notifications with - SPEC §6.2. */
+  /** What each socket is listening to notifications and renewals with - SPEC §6.2, §3.5. */
   private readonly listening = new Map<Socket, Subscription>();
 
   /** The request that opened each socket: who is asking - SPEC §5.5. */
@@ -76,18 +88,17 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.openings.set(client, request);
     // Notifications are not a subscription: every authorised socket gets them,
     // and a client that does not know the topic ignores it.
-    this.listening.set(
-      client,
-      this.notifier.notifications.subscribe((notice) => {
-        client.send(JSON.stringify({ event: NOTIFY_EVENT, data: notice }));
-      }),
-    );
+    const listening = this.notifier.notifications.subscribe((notice) => {
+      client.send(JSON.stringify({ event: NOTIFY_EVENT, data: notice }));
+    });
+    listening.add(this.notifier.renewals.subscribe((topic) => this.renew(client, topic)));
+    this.listening.set(client, listening);
   }
 
   handleDisconnect(client: Socket): void {
-    for (const closing of this.sockets.get(client)?.values() ?? []) {
-      closing.next();
-      closing.complete();
+    const open = this.sockets.get(client);
+    for (const id of [...(open?.keys() ?? [])]) {
+      this.close(open!, id);
     }
     this.sockets.delete(client);
     this.openings.delete(client);
@@ -102,23 +113,76 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
     if (!open || typeof body?.id !== 'string' || body.id === '') {
       return EMPTY;
     }
-    const source = this.registry.find(body.topic);
-    if (!source) {
-      return of({ event: UPDATE_EVENT, data: { id: body.id, type: 'error', reason: `No topic '${body.topic}'` } });
+    // One more, not one that moves: an open id keeps its place - SPEC §3.4.
+    const cap = this.options.maxSubscriptionsPerConnection ?? 0;
+    if (cap > 0 && open.size >= cap && !open.has(body.id)) {
+      return of(update(refusal(body.id, `Too many subscriptions on this connection: ${cap} at most`)));
+    }
+
+    let opened: Observable<UpdateFrame>;
+    try {
+      opened = this.read(client, body);
+    } catch (error) {
+      return of(update(this.refused(body, error)));
     }
 
     // Ends whatever was open under this id before building the new one: the
     // same id twice is a window that moved, and two live windows feeding one
     // list would interleave their frames into it.
     this.close(open, body.id);
-    const closing = new Subject<void>();
-    open.set(body.id, closing);
+    const frames = new ReplaySubject<Observable<UpdateFrame>>(1);
+    open.set(body.id, { asked: body, frames });
+    frames.next(opened);
+    return frames.pipe(switchAll(), map(update));
+  }
 
-    const query = source.readQuery(body.query, this.openings.get(client) as IncomingMessage);
+  /**
+   * Every open subscription of a socket, or those of a topic, as if it had just
+   * been opened - SPEC §3.5.
+   */
+  private renew(client: Socket, topic?: string): void {
+    const open = this.sockets.get(client);
+    for (const [id, { asked, frames }] of [...(open ?? [])]) {
+      if (topic && asked.topic !== topic) {
+        continue;
+      }
+      try {
+        frames.next(this.read(client, asked));
+      } catch (error) {
+        // Refused now: that one is closed, and told why. The others go on.
+        open!.delete(id);
+        frames.next(of(this.refused(asked, error)));
+        frames.complete();
+      }
+    }
+  }
+
+  /** What a subscribe asks for, not opened yet. Throws when it is refused. */
+  private read(client: Socket, body: SubscribeFrame): Observable<UpdateFrame> {
+    const source = this.registry.find(body.topic);
+    if (!source) {
+      throw new Error(`No topic '${body.topic}'`);
+    }
+    // A copy: what the source does to it must not be what a renewal reads again.
+    const query = source.readQuery(structuredClone(body.query), this.openings.get(client) as IncomingMessage);
     return this.updates(body.id, () => source.watch(query, body.deferTotal === true)).pipe(
-      takeUntil(closing),
-      map((data) => ({ event: UPDATE_EVENT, data })),
+      catchError((error: unknown) => {
+        // The source's stream is over, so this subscription is: told, and its
+        // place given back, rather than a list that silently stopped.
+        this.logger.error(`reading '${body.topic}' failed: ${reasonOf(error)}`);
+        const open = this.sockets.get(client);
+        if (open?.get(body.id)?.asked === body) {
+          open.delete(body.id);
+        }
+        return of(refusal(body.id, 'The list could not be read'));
+      }),
     );
+  }
+
+  private refused(asked: SubscribeFrame, error: unknown): UpdateFrame {
+    const reason = reasonOf(error);
+    this.logger.warn(`subscription to '${asked.topic}' refused: ${reason}`);
+    return refusal(asked.id, reason);
   }
 
   /**
@@ -148,7 +212,7 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
     }).pipe(
       map((result) => ack(result === undefined ? { id, ok: true } : { id, ok: true, result: result as JsonValue })),
       catchError((error: unknown) => {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = reasonOf(error);
         this.logger.warn(`command '${body.name}' refused: ${reason}`);
         return of(ack({ id, ok: false, reason }));
       }),
@@ -163,12 +227,12 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
-  private close(open: Map<string, Subject<void>>, id: string): void {
+  private close(open: Map<string, Open>, id: string): void {
     const closing = open.get(id);
     if (closing) {
-      closing.next();
-      closing.complete();
       open.delete(id);
+      closing.frames.next(EMPTY);
+      closing.frames.complete();
     }
   }
 
@@ -194,6 +258,18 @@ export class LivewireGateway implements OnGatewayConnection, OnGatewayDisconnect
       );
     });
   }
+}
+
+function update(data: UpdateFrame): WsResponse<UpdateFrame> {
+  return { event: UPDATE_EVENT, data };
+}
+
+function refusal(id: string, reason: string): UpdateFrame {
+  return { id, type: 'error', reason };
+}
+
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** One acknowledgement, in the envelope Nest sends it in. */
