@@ -78,7 +78,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	connection := newConnection(s, socket, request)
+	connection := newConnection(ctx, s, socket, request)
 	// Listed while it is open, so a notification reaches it — SPEC §6.2.
 	s.listeners.Store(connection, connection)
 	defer s.listeners.Delete(connection)
@@ -87,6 +87,9 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 
 // connection is one socket and the subscriptions open on it.
 type connection struct {
+	// ctx is the connection's own life, the only one a write is bound to: a
+	// write whose context ends closes the socket, every subscription with it.
+	ctx    context.Context
 	server *Server
 	socket *websocket.Conn
 	// opening is the request that opened the socket: who is asking, for a
@@ -120,8 +123,8 @@ func (s *Server) Notify(ctx context.Context, topic string, payload any) {
 	})
 }
 
-func newConnection(server *Server, socket *websocket.Conn, opening *http.Request) *connection {
-	return &connection{server: server, socket: socket, opening: opening, subscriptions: map[string]context.CancelFunc{}}
+func newConnection(ctx context.Context, server *Server, socket *websocket.Conn, opening *http.Request) *connection {
+	return &connection{ctx: ctx, server: server, socket: socket, opening: opening, subscriptions: map[string]context.CancelFunc{}}
 }
 
 func (c *connection) serve(ctx context.Context) {
@@ -302,10 +305,18 @@ func (c *connection) write(ctx context.Context, frame any) error {
 // Writes are serialised here rather than by whoever calls: a subscription
 // publishing, an acknowledgement and a notification are three goroutines, and a
 // WebSocket does not take two writers at once.
+//
+// ctx says whether the frame is still wanted - a subscription closed while it
+// waited for its turn sends nothing - but never bounds the write itself: the
+// socket would close on it, and take every other subscription along (a window
+// that moves closes the previous subscription under the same id).
 func (c *connection) send(ctx context.Context, envelope Envelope) error {
 	c.writing.Lock()
 	defer c.writing.Unlock()
-	return writeFrame(ctx, c.socket, envelope)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return writeFrame(c.ctx, c.socket, envelope)
 }
 
 func writeFrame(ctx context.Context, socket *websocket.Conn, envelope Envelope) error {

@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+### Fixes
+
+- **Go: a subscription that ends mid-write no longer closes the socket.** A window that moved (the same id subscribed again) or an unsubscribe cancelled the context its frame was being written with, and the WebSocket closed on it, taking every other subscription of the connection along. Writes are now bound to the connection; a closed subscription only drops the frame it had not started.
+
 ---
 
 ## 0.9.0

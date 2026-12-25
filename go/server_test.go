@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -320,5 +321,60 @@ func TestALateSubscriptionGetsASnapshotOfWhereThingsAre(t *testing.T) {
 	}
 	if rows := frame["rows"].([]any); len(rows) != 1 || rows[0].(map[string]any)["id"] != "r1" {
 		t.Fatalf("rows = %+v", frame["rows"])
+	}
+}
+
+// A subscription closed while its frame is being written leaves the socket up:
+// a window that moves (the same id again) or an unsubscribe ends that
+// subscription only, never the connection the others share.
+func TestASubscriptionClosedMidWriteLeavesTheSocketUp(t *testing.T) {
+	_, source, socket := serverOf(t, Options{})
+	// Frames large enough for a write to take a while; the client reads them all.
+	socket.socket.SetReadLimit(-1)
+
+	rows := make([]Row, 2000)
+	for i := range rows {
+		rows[i] = row(strings.Repeat("x", 40) + strconv.Itoa(i))
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			rows[i%len(rows)].UpdatedAt = strconv.Itoa(i)
+			source.moveTo(append([]Row(nil), rows...)...)
+		}
+	}()
+
+	failed := make(chan error, 1)
+	go func() {
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_, _, err := socket.socket.Read(ctx)
+			cancel()
+			if err != nil {
+				failed <- err
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 300; i++ {
+		socket.send(SubscribeEvent, map[string]any{"id": "a", "topic": "rows"})
+		if i%3 == 0 {
+			socket.send(UnsubscribeEvent, map[string]any{"id": "a"})
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-failed:
+		if !strings.Contains(err.Error(), "deadline") {
+			t.Fatalf("the socket closed: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
 	}
 }
