@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 0.10.0
+
 ### Features
 
 - **A cap on the subscriptions of one connection** (SPEC §3.4), unlimited unless set. One more is answered by an error under its id and opens nothing; the connection and its other subscriptions go on. Moving an open one is not one more, an unsubscribe frees a place. Go `Options.MaxSubscriptionsPerConnection`, NestJS and in-memory `maxSubscriptionsPerConnection`, Quarkus `livewire.max-subscriptions-per-connection`, Rust `Options::max_subscriptions_per_connection`.
