@@ -358,6 +358,36 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: 'a subscription replaced or closed while its frames go out leaves the connection up',
+    spec: '§3.2, §3.3',
+    async run(wire) {
+      wire.subscribe('a', 'rows');
+      await wire.next('a snapshot');
+
+      // The window moves while it is replaced and closed, over and over: a frame
+      // of the subscription being ended is on its way when it ends. Ending it
+      // must end that subscription alone, never the connection.
+      const touches: Promise<void>[] = [];
+      for (let i = 0; i < 60; i++) {
+        touches.push(wire.touch());
+        wire.subscribe('a', 'rows', { round: i });
+        if (i % 3 === 0) {
+          wire.unsubscribe('a');
+        }
+      }
+      await Promise.all(touches);
+
+      wire.subscribe('z', 'rows');
+      for (;;) {
+        const frame = await wire.next("a snapshot for 'z', the connection still up");
+        if (frame.id === 'z') {
+          expect(frame.type === 'snapshot', `frame was ${frame.type}`);
+          return;
+        }
+      }
+    },
+  },
+  {
     name: 'unsubscribing stops the frames',
     spec: '§3.3',
     async run(wire) {
