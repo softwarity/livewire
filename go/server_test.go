@@ -350,13 +350,12 @@ func TestASubscriptionClosedMidWriteLeavesTheSocketUp(t *testing.T) {
 		}
 	}()
 
+	// Read without a deadline: a read whose context ends closes the client's
+	// own socket, which would look like the server closing it.
 	failed := make(chan error, 1)
 	go func() {
 		for {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_, _, err := socket.socket.Read(ctx)
-			cancel()
-			if err != nil {
+			if _, _, err := socket.socket.Read(context.Background()); err != nil {
 				failed <- err
 				return
 			}
@@ -372,9 +371,7 @@ func TestASubscriptionClosedMidWriteLeavesTheSocketUp(t *testing.T) {
 	}
 	select {
 	case err := <-failed:
-		if !strings.Contains(err.Error(), "deadline") {
-			t.Fatalf("the socket closed: %v", err)
-		}
+		t.Fatalf("the socket closed: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 }
