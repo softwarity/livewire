@@ -1,4 +1,4 @@
-import { AfterViewInit, Component, OnDestroy, inject, signal, viewChild } from '@angular/core';
+import { AfterViewInit, Component, OnDestroy, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { CdkVirtualScrollViewport, ScrollingModule } from '@angular/cdk/scrolling';
 import { LiveIndicatorComponent, LiveTopic, LiveWindowDataSource, LivewireClient } from '@softwarity/livewire';
 import { CodeComponent } from '../code/code.component';
@@ -193,6 +193,7 @@ interface Traffic {
       }
     `,
   ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `
     <h2>Live demo</h2>
 
@@ -229,7 +230,7 @@ interface Traffic {
           <div
             *cdkVirtualFor="let row of source; let index = index"
             class="row"
-            [class.fresh]="source.fresh(row?.id)"
+            [class.fresh]="source.fresh($safeNavigationMigration($safeNavigationMigration(row?.id)))"
           >
             @if (row) {
               <span class="flight">{{ row.flight }}</span>

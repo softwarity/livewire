@@ -1,10 +1,11 @@
-import { Component } from '@angular/core';
+import { Component, ChangeDetectionStrategy } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { CodeComponent } from '../code/code.component';
 
 @Component({
   selector: 'app-protocol',
   imports: [CodeComponent, RouterLink],
+  changeDetection: ChangeDetectionStrategy.Eager,
   template: `
     <h2>The protocol</h2>
 
