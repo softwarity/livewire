@@ -1,6 +1,6 @@
 module.exports = {
   preset: 'jest-preset-angular',
-  testEnvironment: 'jsdom',
+  testEnvironment: 'jest-preset-angular/environments/jest-jsdom-env',
   rootDir: '.',
   setupFilesAfterEnv: ['<rootDir>/test/setup.ts'],
   testRegex: '(/test/.*|(\\.|/)(test|spec))\\.tsx?$',
