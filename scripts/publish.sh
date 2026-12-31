@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Publishes one release everywhere: run by softwarity/release-flow (its `publish`
-# input) once the release commit and tag exist on the runner, before anything is
+# Publishes one release everywhere: run by the release job of main.yml once the release commit and tag exist on the runner, before anything is
 # pushed. A failure here pushes nothing - no tag, no GitHub Release, no commit.
 #
 # Maven Central first: it is the registry that validates what it is given

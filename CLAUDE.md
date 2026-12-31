@@ -40,7 +40,7 @@ l'écran montrerait, ce qui couvre le transport *et* l'application des trames.
 Les deux défauts de la 0.2.x (envoi sur socket `CONNECTING`, styles avalés) sont
 passés à travers 32 tests parce que rien ne mettait le client à l'épreuve.
 
-CI : `unit-tests.yml` (job TypeScript, avec un JDK et cargo pour les conformités Quarkus et Rust, + job Go + job Quarkus + job Rust : fmt, clippy `-D warnings`, tests, `cargo publish --dry-run`), `release.yml` (vérifie le token
+CI : `main.yml` (job TypeScript, avec un JDK et cargo pour les conformités Quarkus et Rust, + job Go + job Quarkus + job Rust : fmt, clippy `-D warnings`, tests, `cargo publish --dry-run`), `release.yml` (vérifie le token
 npm, le token Central et la clé GPG ; bump commun, build, tests, stage aussi les poms ;
 puis `release-flow` avec `publish: ./scripts/publish.sh`, qui tourne **après le commit
 et le tag locaux, avant tout push** : `./mvnw -Prelease deploy` vers Maven Central —
@@ -259,10 +259,13 @@ Tout le reste — README, doc, CI, conformité, publication — est fait.
 
 ### Releaser
 
-Onglet Actions → *Create Tag/Release* → `patch` / `minor` / `major`. Le reste
-est automatique : les quatre paquets et les deux lockfiles passent au numéro,
-`softwarity/release-flow` referme `## NEXT RELEASE` sur la version et publie la
-Release, `v X.Y.Z` déclenche npm et `go/vX.Y.Z` publie le module Go.
+Chaque run vert de `main.yml` sur `main` finit par le job **Release (approve to
+publish)** : l'approuver (*Review deployments*), commentaire vide = `patch`, sinon
+`minor` ou `major`. `[skip release]` dans le message de commit n'en propose pas. Le
+reste est automatique : les quatre paquets, les poms, le crate et les deux lockfiles
+passent au numéro, `## NEXT RELEASE` prend la version, `scripts/publish.sh` publie sur
+Maven Central puis npm (sans jeton : trusted publishing), et seulement ensuite le
+commit, `vX.Y.Z` et `go/vX.Y.Z` (le module Go) sont poussés et la Release créée.
 
 Trois pièges déjà payés, tous dans les workflows :
 

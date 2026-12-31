@@ -1,0 +1,330 @@
+name: CI
+run-name: ${{ github.actor }} run CI on ${{ github.repository }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Each run on main keeps its own group: a push must not cut a release short. A
+# run left behind is harmless, it refuses to release once main has moved.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      # The conformance suite drives the Quarkus fixture too: a JDK, or it skips itself.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      # And the Rust fixture: cargo, or it skips itself.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: npm ci
+      - run: npm run build
+      - run: npm run check
+      # Compiled before the suite, not inside it: jest runs the spec files side by
+      # side, and a cargo build of the fixture in the Rust spec's beforeAll takes
+      # every core of the runner while the Go and Quarkus servers answer theirs -
+      # enough to delay a frame behind an HTTP request and fail a scenario. The
+      # spec's own cargo build then has nothing left to do.
+      - name: Build the Rust conformance fixture
+        working-directory: rust
+        run: cargo build --locked --example conformance --features axum
+      - run: npm test
+
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.23'
+          # The module is in go/, so its checksum file is not at the root where
+          # the cache looks by default.
+          cache-dependency-path: go/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
+      # What crates.io would be sent, built on its own: a path outside the
+      # crate, or a file the package leaves out, fails here and not at release.
+      - run: cargo publish --locked --dry-run
+
+  quarkus:
+    name: Quarkus
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: quarkus
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: ./mvnw -B verify
+
+  # A release is an approval on a green run, as in plug and polyglot. Every
+  # run on main ends here, waiting on the `release` environment, which requires
+  # a reviewer. What is released is the commit this run tested. The bump rides
+  # in the comment of the approval: empty is a patch, "minor" or "major" say
+  # so. Not approving costs nothing. A commit whose message says [skip release]
+  # offers none.
+  release:
+    name: Release (approve to publish)
+    needs: [node, go, rust, quarkus]
+    if: >-
+      github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip release]')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      # The approval is read, and the site deployed again.
+      actions: write
+      # npm trusted publishing, and its provenance.
+      id-token: write
+    steps:
+      - name: Read the approval
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          approval=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/approvals" \
+            --jq '[.[] | select(.state == "approved") | select(any(.environments[]; .name == "release"))] | last')
+          # GitHub creates an unprotected environment the first time a job
+          # names one, and an unprotected one would release every push.
+          if [ -z "$approval" ] || [ "$approval" = "null" ]; then
+            echo "::error::nobody approved this release: the 'release' environment must require a reviewer (Settings > Environments > release)"
+            exit 1
+          fi
+          comment=$(jq -r '.comment // ""' <<<"$approval")
+          bump=$(printf '%s' "$comment" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          case "$bump" in
+            "") bump="patch" ;;
+            patch|minor|major) ;;
+            *) echo "::error::the approval comment must be empty (patch), minor or major, not '$comment'"; exit 1 ;;
+          esac
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+          echo "approved as a $bump release"
+      # The version commit and the tag are pushed by the release App.
+      - id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.token.outputs.token }}
+      # main must still be the commit this run tested, give or take
+      # documentation pushed with [skip ci].
+      - name: main is still the tested commit
+        env:
+          TESTED: ${{ github.sha }}
+        run: |
+          set -e
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$TESTED" ]; then
+            moved=$(git diff --name-only "$TESTED" "$head" | grep -vxE 'README\.md|RELEASE_NOTES\.md' || true)
+            if [ -n "$moved" ]; then
+              echo "::error::main is at ${head::7} but this run tested ${TESTED::7}, and the difference is more than documentation:"
+              echo "$moved" | sed 's/^/         /'
+              echo "         Run the pipeline on main again, then approve that one."
+              exit 1
+            fi
+            echo "main moved from ${TESTED::7} to ${head::7} by documentation only; releasing ${head::7} with this run's green"
+          fi
+      - name: Who the App commits as
+        id: who
+        env:
+          SLUG: ${{ steps.token.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "users/${SLUG}[bot]" --jq .id)
+          echo "name=${SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${id}+${SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      # The Portal user token goes into a <server id="central">, the key into the
+      # runner's keyring; the gpg plugin reads MAVEN_GPG_PASSPHRASE.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      # No npm token: npm trusts this workflow, in the `release` environment,
+      # package by package. Asked before anything is built, with what else npm
+      # checks only when publishing: the repository each package names.
+      - name: npm trusts this workflow
+        run: |
+          set -euo pipefail
+          id=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -r .value)
+          echo "::add-mask::$id"
+          bad=0
+          for manifest in packages/*/package.json; do
+            name=$(jq -r .name "$manifest")
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $id" \
+              "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${name/\//%2f}")
+            if [ "$code" != 200 ] && [ "$code" != 201 ]; then
+              echo "::error::npm answered $code: $name has no trusted publisher for ${GITHUB_REPOSITORY}, main.yml, environment release"
+              bad=1
+            fi
+            url=$(jq -r '.repository.url // ""' "$manifest" | sed -E 's#^git\+##; s#\.git$##')
+            if [ "$url" != "https://github.com/${GITHUB_REPOSITORY}" ]; then
+              echo "::error::$manifest: repository.url is '$url', npm expects https://github.com/${GITHUB_REPOSITORY}"
+              bad=1
+            fi
+          done
+          exit $bad
+      # Same reason, for Maven Central: the Portal user token, then the signing
+      # key. The query names a version that does not exist - all it has to do is
+      # not answer 401.
+      - name: The Maven Central token and the signing key still work
+        env:
+          CENTRAL_USERNAME: ${{ vars.MAVEN_CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          curl -sSf -o /dev/null \
+            -H "Authorization: Bearer $(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_TOKEN" | base64 -w0)" \
+            "https://central.sonatype.com/api/v1/publisher/published?namespace=io.softwarity&name=quarkus-livewire&version=0.0.0"
+          echo check | gpg --batch --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --clearsign > /dev/null
+      - run: npm ci
+      # Before the build, so that its output carries the version it ships under.
+      # The root manifest is left alone: release-flow bumps it, and reads the
+      # version before from it. The tests ran on this commit; only the version
+      # changes here.
+      - name: Put every package on the version this release carries
+        env:
+          BUMP: ${{ steps.bump.outputs.bump }}
+        run: |
+          set -e
+          next=$(node -p '
+            const [major, minor, patch] = require("./package.json").version.split(".").map(Number);
+            ({ major: [major + 1, 0, 0], minor: [major, minor + 1, 0], patch: [major, minor, patch + 1] })[process.env.BUMP].join(".")
+          ')
+          node scripts/version-all.mjs "$next"
+          npm install --package-lock-only --ignore-scripts
+      - run: npm run build
+      # Staged rather than committed: release-flow commits the index as it finds
+      # it, so all of this lands in the release commit.
+      - name: Stage the version, and the lockfiles that record it
+        run: |
+          npm install --package-lock-only --ignore-scripts --prefix docs
+          git add packages/*/package.json package-lock.json docs/package-lock.json quarkus/pom.xml quarkus/*/pom.xml rust/Cargo.toml rust/Cargo.lock
+      - name: Version, release notes, commit and tag
+        id: flow
+        uses: softwarity/release-flow@f0b0b4897a59e72e4580b6d3962f9daf919c38af # v1.5.1
+        with:
+          bump: ${{ steps.bump.outputs.bump }}
+          language: node
+          push: "false"
+          create-release: "false"
+          commit-user-name: ${{ steps.who.outputs.name }}
+          commit-user-email: ${{ steps.who.outputs.email }}
+      # Every registry before the push: one that refuses leaves no tag, no commit
+      # and no GitHub Release behind. main must not have moved meanwhile.
+      - name: Commit the version, publish everywhere
+        env:
+          RELEASE_VERSION: ${{ steps.flow.outputs.version }}
+          RELEASE_TAG: ${{ steps.flow.outputs.tag }}
+          MAVEN_CENTRAL_USERNAME: ${{ vars.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin main
+          if [ "$(git rev-parse HEAD~1)" != "$(git rev-parse origin/main)" ]; then
+            echo "::error::main moved during this release: nothing was published, approve the run of its latest commit"
+            exit 1
+          fi
+          # [skip ci]: a pipeline on the version commit would offer a release of
+          # the same code.
+          git commit --amend --reset-author -m "$RELEASE_VERSION [skip ci]"
+          git tag -f "$RELEASE_TAG"
+          ./scripts/publish.sh
+
+      # Should this fail, the registries have the version and git does not:
+      # push the commit and the tag by hand, do not approve another release.
+      - name: Push the version commit and the tags
+        env:
+          TAG: ${{ steps.flow.outputs.tag }}
+        run: |
+          # Go has no registry: a module in a subdirectory is fetched under
+          # go/vX.Y.Z, on the same commit.
+          git tag -a "go/$TAG" -m "go/$TAG"
+          git push --atomic origin HEAD:main "refs/tags/$TAG" "refs/tags/go/$TAG"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: ${{ steps.flow.outputs.version }}
+          TAG: ${{ steps.flow.outputs.tag }}
+          NOTES: ${{ steps.flow.outputs.notes }}
+        run: |
+          set -e
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          # The version is out already: an API hiccup must not leave it without
+          # its release.
+          for i in 1 2 3 4 5; do
+            gh release view "$TAG" >/dev/null 2>&1 && break
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" && break
+            [ "$i" = 5 ] && exit 1
+            sleep $((i * 5))
+          done
+          echo "## Released $VERSION" >> "$GITHUB_STEP_SUMMARY"
+      # The site carries the version, and [skip ci] kept it from being built.
+      - name: Deploy the site on the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-doc.yml --ref main -R "$GITHUB_REPOSITORY"
