@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+---
+
+## 0.10.1
+
 ### Security
 
 - **Published without a stored token** - the npm packages now go through trusted publishing: npm accepts them only from this repository's release job, once approved, with their provenance. Nothing changes in how they are used.
