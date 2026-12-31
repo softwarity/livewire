@@ -1,6 +1,6 @@
 {
   "name": "@softwarity/livewire",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Live query synchronisation for Angular: subscribe to a query over one WebSocket, get its answer and every answer after it. Virtual-scroll data source included.",
   "keywords": [
     "angular",
@@ -38,7 +38,7 @@
     "rxjs": "^7.5.0"
   },
   "dependencies": {
-    "@softwarity/livewire-protocol": "0.10.1",
+    "@softwarity/livewire-protocol": "0.10.2",
     "tslib": "^2.6.2"
   },
   "devDependencies": {
@@ -49,7 +49,7 @@
     "@angular/core": "^22.3.4",
     "@angular/platform-browser": "^22.3.4",
     "@angular/platform-browser-dynamic": "^22.3.4",
-    "@softwarity/livewire-mock": "0.10.1",
+    "@softwarity/livewire-mock": "0.10.2",
     "@types/jest": "^30.0.0",
     "jest": "^30.5.2",
     "jest-preset-angular": "^18.0.0",
