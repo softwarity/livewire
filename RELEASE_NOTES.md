@@ -2,6 +2,10 @@
 
 ## NEXT RELEASE
 
+### Changes
+
+- **`@softwarity/livewire` is built with Angular 22**, no longer with Angular 19. It still installs on Angular 19 and later, and nothing changes in how it is used. The other packages are unchanged.
+
 ---
 
 ## 0.10.1
